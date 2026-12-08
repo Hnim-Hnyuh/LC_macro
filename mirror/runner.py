@@ -23,7 +23,7 @@ def run_mirror(mcfg, gui_log=None, on_status=None):
     unk_lim = float(mcfg.get("unknown_timeout", 20))
     same_lim = float(mcfg.get("same_state_timeout", 60))
     hard_cap = float(mcfg.get("max_runtime_min", 60)) * 60.0
-    tick = float(mcfg.get("tick_sec", 0.4))
+    tick = max(0.5, float(mcfg.get("tick_sec", 0.5)))
 
     if not ctx.dry:
         threading.Thread(
@@ -35,6 +35,7 @@ def run_mirror(mcfg, gui_log=None, on_status=None):
     t0 = time.time()
     try:
         rect = lm.get_rect(focus=not ctx.dry)
+        lm.scan_screen_profile(rect, lambda m: logger.log(1, ctx.floor, "RUNNER", m))
         for run_i in range(1, total_runs + 1):
             ctx.run_idx, ctx.floor, ctx.done_run, ctx.claimed = run_i, 1, False, False
             last_st, same_since, unk_since, fails = None, time.time(), None, 0
@@ -45,6 +46,7 @@ def run_mirror(mcfg, gui_log=None, on_status=None):
                     logger.error(0, ctx.floor, last_st or "UNKNOWN", f"Hard runtime cap {hard_cap/60:.0f}m exceeded")
                     return False
                 rect = lm.get_rect()
+                lm.scan_screen_profile(rect, lambda m: logger.log(1, ctx.floor, "RUNNER", m))
                 fr = lm.grab(rect)
                 st, step, name, pt, sc = classify(fr, last_st, rect)
                 if on_status:

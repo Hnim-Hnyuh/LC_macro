@@ -114,6 +114,8 @@ def press_key(key):
     _send_input(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=KEYEVENTF_KEYUP)))
 
 # --- CR-9: Heavy-tailed / mixture timing distribution ---
+MIN_BTN_DELAY = 0.5
+
 def human_delay(base=None):
     """85% quick log-normal cadence around base (~150-450ms), 15% natural hesitation (0.75-2.2s)."""
     b = 0.30 if base is None else max(0.05, float(base))
@@ -194,7 +196,12 @@ def click(x, y, times=1, delay=None, gap=None, label=None):
             mouse_click()
             if i < times - 1:
                 sleep(random.uniform(0.06, 0.22) if gap is None else gap)
-    post = human_delay(cfg["delay"] * 0.65) if delay is None else (human_delay(delay) if delay >= 0.25 else delay)
+    if delay is None:
+        post = max(MIN_BTN_DELAY, human_delay(max(MIN_BTN_DELAY, cfg["delay"] * 0.65)))
+    elif delay >= MIN_BTN_DELAY:
+        post = max(delay, human_delay(delay))
+    else:
+        post = delay
     sleep(post)
 
 def drag(x1, y1, x2, y2, dur=0.45, hold=0.35):
@@ -217,22 +224,29 @@ def drag(x1, y1, x2, y2, dur=0.45, hold=0.35):
         mouse_up()
     sleep(random.uniform(0.16, 0.28))
 
-def tap_random(rect, clicks_range, d_range, log, tag):
+def tap_random(rect, clicks_range, d_range, log, tag, zone=None, stop_if=None):
     l, t, w, h = rect
+    x0, x1, y0, y1 = zone if zone is not None else (0.15, 0.75, 0.15, 0.85)
     m = random.randint(1, 3)
-    pts = [(l + random.randint(int(w * 0.15), int(w * 0.75)), t + random.randint(int(h * 0.15), int(h * 0.85))) for _ in range(m)]
+    pts = [(l + random.randint(int(w * x0), int(w * x1)), t + random.randint(int(h * y0), int(h * y1))) for _ in range(m)]
     k = random.randint(*clicks_range)
+    done = 0
     with click_lock:
         for i in range(k):
             if stop_ev.is_set():
                 raise InterruptedError("Stopped")
+            if stop_if and stop_if():
+                break
             human_move(*pts[i % m])
+            if stop_if and stop_if():
+                break
             mouse_click()
+            done += 1
             if i < k - 1:
                 sleep(random.uniform(*d_range))
-    log(f"{tag} x{k} ({m} pts)")
+    log(f"{tag} x{done} ({m} pts)")
 
-def wait_click(name, timeout=8, log=None):
+def wait_click(name, timeout=8, log=None, clicks=None):
     rect = get_rect()
     pt = wait_find(name, timeout, log=log) or fb_pt(name, rect)
     if not pt:
@@ -242,6 +256,7 @@ def wait_click(name, timeout=8, log=None):
     if name in JITTER_BTNS:
         pt = jitter_pt(name, *pt, rect)
     if name == "drive":
-        click(*pt, times=2, gap=0.67, label=name)
+        click(*pt, times=2 if clicks is None else clicks, gap=0.67, label=name)
     else:
-        click(*pt, times=random.randint(1, 5) if "confirm" in name else 1, label=name)
+        n = clicks if clicks is not None else (random.randint(1, 5) if "confirm" in name else 1)
+        click(*pt, times=n, label=name)

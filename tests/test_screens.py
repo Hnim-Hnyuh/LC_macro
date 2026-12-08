@@ -910,5 +910,151 @@ class TestMirrorM1(unittest.TestCase):
         self.assertTrue(getattr(ctx, "map_panned", False), f"Expected ctx.map_panned=True when Boss missing, logs={logs}")
         self.assertTrue(any("pan map right to reveal boss" in l for l in logs), f"Expected pan log, got: {logs}")
 
+    def test_charge_confirm_single_click_and_daily_count_ocr_guard(self):
+        from unittest.mock import patch
+        import core.input as cin
+        import core.tasks as ctasks
+
+        # 1) wait_click("confirm", clicks=1) must NEVER spam 1..5 clicks even if randint returns 5
+        clicked = []
+        with patch.object(cin, "get_rect", return_value=(0, 0, 1532, 814)), \
+             patch.object(cin, "wait_find", return_value=(500, 500)), \
+             patch.object(cin, "jitter_pt", side_effect=lambda n, x, y, r: (x, y)), \
+             patch.object(cin.random, "randint", return_value=5), \
+             patch.object(cin, "click", side_effect=lambda *a, **kw: clicked.append((a, kw))):
+            cin.wait_click("confirm", clicks=1)
+        self.assertEqual(len(clicked), 1)
+        self.assertEqual(clicked[0][1].get("times", clicked[0][0][2] if len(clicked[0][0]) > 2 else 1), 1)
+
+        # 2) charge(2) must click confirm strictly once per iteration (total 2 Lunacy confirms, times=1 each)
+        st_box = {"date": "2026-12-08", "charges": 0}
+        dc_seq = iter([0, 1, 1, 2])
+        confirm_calls = []
+        logs = []
+
+        def fake_wait_click(name, timeout=8, log=None, clicks=None):
+            if name == "confirm":
+                confirm_calls.append(clicks)
+
+        with patch.object(ctasks, "load_state", side_effect=lambda: dict(st_box)), \
+             patch.object(ctasks, "save_json", side_effect=lambda p, d, **kw: st_box.update(d)), \
+             patch.object(ctasks, "get_rect", return_value=(0, 0, 1532, 814)), \
+             patch.object(ctasks, "grab", return_value=np.zeros((814, 1532), dtype=np.uint8)), \
+             patch.object(ctasks, "find", side_effect=lambda name, *a, **kw: (500, 500) if name == "recharge_text" else None), \
+             patch.object(ctasks, "wait_find", side_effect=lambda name, *a, **kw: (500, 500) if name == "recharge_text" else None), \
+             patch.object(ctasks, "_read_daily_count", side_effect=lambda fr: next(dc_seq)), \
+             patch.object(ctasks, "wait_click", side_effect=fake_wait_click), \
+             patch.object(ctasks, "sleep", return_value=None), \
+             patch.object(ctasks, "press_key", return_value=None):
+            ctasks.charge(2, logs.append)
+        self.assertEqual(confirm_calls, [1, 1], f"Expected two single-click confirms, got {confirm_calls}, logs={logs}")
+        self.assertEqual(st_box["charges"], 2)
+
+        # 3) charge(2) must stop immediately when OCR reads Daily Count 3/10 (> 2/10!) without clicking confirm
+        st_box2 = {"date": "2026-12-08", "charges": 1}
+        confirm_calls2 = []
+        logs2 = []
+        with patch.object(ctasks, "load_state", side_effect=lambda: dict(st_box2)), \
+             patch.object(ctasks, "save_json", side_effect=lambda p, d, **kw: st_box2.update(d)), \
+             patch.object(ctasks, "get_rect", return_value=(0, 0, 1532, 814)), \
+             patch.object(ctasks, "grab", return_value=np.zeros((814, 1532), dtype=np.uint8)), \
+             patch.object(ctasks, "find", side_effect=lambda name, *a, **kw: (500, 500) if name == "recharge_text" else None), \
+             patch.object(ctasks, "wait_find", side_effect=lambda name, *a, **kw: (500, 500) if name == "recharge_text" else None), \
+             patch.object(ctasks, "_read_daily_count", return_value=3), \
+             patch.object(ctasks, "wait_click", side_effect=lambda name, *a, **kw: confirm_calls2.append((name, kw)) if name == "confirm" else None), \
+             patch.object(ctasks, "sleep", return_value=None), \
+             patch.object(ctasks, "press_key", return_value=None):
+            ctasks.charge(2, logs2.append)
+        self.assertEqual(confirm_calls2, [], f"Must NOT click confirm at Daily Count 3/10, got {confirm_calls2}")
+        self.assertEqual(st_box2["charges"], 3)
+
+    def test_screen_profile_aspect_calibration_and_reward_gifts_evidence2(self):
+        import copy, threading
+        prof = lm.scan_screen_profile((12, 36, 1546, 902))
+        self.assertAlmostEqual(prof["fx"], 1.0, places=3)
+        self.assertAlmostEqual(prof["fy"], (1546 / 902.0) / (lm.BASE[0] / float(lm.BASE[1])), places=3)
+        # Restore BASE profile check
+        p_base = lm.scan_screen_profile((0, 0, lm.BASE[0], lm.BASE[1]))
+        self.assertEqual((p_base["fx"], p_base["fy"]), (1.0, 1.0))
+
+        # Test actual evidence2 3-card REWARD_GIFTS frame with real 1546x902 aspect ratio!
+        ev2_p = r"C:\Users\minht.DESKTOP-7EBFRE0\.gemini\antigravity\brain\98b3cc9c-a341-454b-aabc-d27b7bc2b1f6\scratch\ev2_key\t_438s.jpg"
+        if not os.path.exists(ev2_p):
+            return
+        im = cv2.imread(ev2_p, 0)
+        fr = cv2.resize(im[24:626, 4:1038], lm.BASE)
+        rect = (12, 36, 1546, 902)
+        c = copy.deepcopy(DEF_MCFG)
+        c["dry_run"] = True
+        logs = []
+        ctx = RunCtx(c, MirrorLogger(gui_log=logs.append, save_debug_png=False), threading.Event())
+        self.assertTrue(HANDLERS["REWARD_GIFTS"](ctx, fr, rect, 42, "REWARD_GIFTS", "mirror/mounting_trials", (1160, 560), 0.90))
+        card_clicks = [l for l in logs if "click reward_gift_" in l]
+        self.assertEqual(len(card_clicks), 1, f"Expected 1 card click for Select 0/1, got: {logs}")
+        m = re.search(r"pt=\((\d+),", card_clicks[0])
+        self.assertIsNotNone(m)
+        cx = int(m.group(1))
+        self.assertGreaterEqual(cx, 420, f"Clicked empty left margin instead of a card! {card_clicks[0]}")
+        # Card 1 is Owned (Lithograph), Card 3 has Max HP +2.5% -> must pick unowned Card 2 (Curriculum Vitae, x ~ 700..900)
+        self.assertTrue(680 <= cx <= 920, f"Expected unowned 0%-MaxHP Card 2, got {card_clicks[0]} | logs={logs}")
+
+    def test_reward_card_cancel_popup_and_safe_loading_tap(self):
+        import copy, threading
+        from unittest.mock import patch
+        import core.input as cin
+        # 1) tap_random with safe upper zone must keep every click inside upper zone
+        moves = []
+        with patch.object(cin, "human_move", side_effect=lambda x, y, **kw: moves.append((x, y))), \
+             patch.object(cin, "mouse_click", return_value=None), \
+             patch.object(cin, "sleep", return_value=None):
+            cin.tap_random((0, 0, 1500, 900), (3, 3), (0.05, 0.05), lambda _: None, "Load", zone=(0.18, 0.52, 0.08, 0.22))
+        self.assertEqual(len(moves), 3)
+        self.assertTrue(all(270 <= x <= 780 and 72 <= y <= 198 for x, y in moves), f"Out of safe zone: {moves}")
+
+        # 2) h_reward_card on 'You have not selected a reward yet' popup must click Cancel, NEVER Confirm
+        p426 = r"C:\Users\minht.DESKTOP-7EBFRE0\.gemini\antigravity\brain\98b3cc9c-a341-454b-aabc-d27b7bc2b1f6\scratch\ev2_detail\d_426s.jpg"
+        if not os.path.exists(p426):
+            return
+        im = cv2.imread(p426, 0)
+        fr = cv2.resize(im[24:626, 4:1038], lm.BASE)
+        rect = (12, 36, 1546, 902)
+        c = copy.deepcopy(DEF_MCFG)
+        c["dry_run"] = True
+        logs = []
+        ctx = RunCtx(c, MirrorLogger(gui_log=logs.append, save_debug_png=False), threading.Event())
+        self.assertTrue(HANDLERS["REWARD_CARD"](ctx, fr, rect, 41, "REWARD_CARD", "mirror/reward_hdr", (400, 140), 0.90))
+        self.assertTrue(any("cancel" in l.lower() for l in logs), f"Expected popup Cancel click, got: {logs}")
+        self.assertFalse(any("confirm" in l.lower() for l in logs), f"Must NOT click Confirm on abandon-reward popup: {logs}")
+
+    def test_map_does_not_pan_when_zero_nodes_and_refines_reward_card_over_map_hdr(self):
+        import copy, threading
+        # 1) Blank transition frame (0 nodes) must NEVER drag pan map right
+        fr_blk = np.zeros((lm.BASE[1], lm.BASE[0]), dtype=np.uint8)
+        c = copy.deepcopy(DEF_MCFG)
+        c["dry_run"] = True
+        logs = []
+        ctx = RunCtx(c, MirrorLogger(gui_log=logs.append, save_debug_png=False), threading.Event())
+        HANDLERS["MAP"](ctx, fr_blk, (0, 0, lm.BASE[0], lm.BASE[1]), 16, "MAP", "mirror/map_hdr", (150, 110), 0.90)
+        self.assertFalse(ctx.map_panned, f"Must not pan map when 0 nodes detected: {logs}")
+        self.assertFalse(any("pan map right" in l for l in logs), f"Unexpected pan log: {logs}")
+
+        # 2) Foreground REWARD_CARD over background 'Exploring Floor 1' must classify as REWARD_CARD, NOT MAP
+        p431 = r"C:\Users\minht.DESKTOP-7EBFRE0\.gemini\antigravity\brain\98b3cc9c-a341-454b-aabc-d27b7bc2b1f6\scratch\ev2_key\t_431s.jpg"
+        if not os.path.exists(p431):
+            return
+        im = cv2.imread(p431, 0)
+        fr = cv2.resize(im[24:626, 4:1038], lm.BASE)
+        st, *_ = classify(fr, last_state="REWARD_CARD", rect=(12, 36, 1546, 902))
+        self.assertEqual(st, "REWARD_CARD", f"Expected REWARD_CARD over background Exploring Floor 1, got {st}")
+
+    def test_min_action_delay_0_5s(self):
+        import core.input as cin
+        import mirror.handlers as mh
+        self.assertGreaterEqual(cin.MIN_BTN_DELAY, 0.5)
+        self.assertGreaterEqual(mh.ACTION_DELAY, 0.5)
+        self.assertGreaterEqual(DEF_MCFG["tick_sec"], 0.5)
+        for _ in range(20):
+            self.assertGreaterEqual(mh._m2_delay(), 0.5)
+
 if __name__ == "__main__":
     unittest.main()

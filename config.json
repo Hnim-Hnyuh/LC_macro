@@ -18,7 +18,7 @@
   },
   "tasks": {
     "charge": {
-      "en": false,
+      "en": true,
       "n": 2
     },
     "skip10": {
@@ -27,7 +27,7 @@
     },
     "thread": {
       "en": false,
-      "n": 1
+      "n": 3
     }
   },
   "combat": {

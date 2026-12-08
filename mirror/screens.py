@@ -92,8 +92,13 @@ def match_ms(name, frame, rect, roi, thr):
         return None
     ox, oy = (max(0, roi[0]), max(0, roi[1])) if roi else (0, 0)
     g = frame[oy:min(frame.shape[0], roi[3]), ox:min(frame.shape[1], roi[2])] if roi else frame
-    for s in (0.93, 1.07):
-        th, tw = int(tpl.shape[0] * s), int(tpl.shape[1] * s)
+    prof = lm.scan_screen_profile(rect)
+    pfx, pfy = prof["fx"], prof["fy"]
+    ar_diff = (abs(pfx - 1.0) > 0.02 or abs(pfy - 1.0) > 0.02)
+    tries = [(s, pfx, pfy) for s in (1.0, 0.93, 1.07)] if ar_diff else []
+    tries.extend([(0.93, 1.0, 1.0), (1.07, 1.0, 1.0)])
+    for s, fx, fy in tries:
+        th, tw = int(tpl.shape[0] * fy * s), int(tpl.shape[1] * fx * s)
         if th < 8 or tw < 8 or th > g.shape[0] or tw > g.shape[1]:
             continue
         _, mv, _, ml = cv2.minMaxLoc(cv2.matchTemplate(g, cv2.resize(tpl, (tw, th)), cv2.TM_CCOEFF_NORMED))
@@ -129,6 +134,13 @@ def _refine_hit(hit, frame, rect):
         ofh = ocr.find_text(frame, "forfeit", roi=(420, 420, 820, 620), rect=rect)
         if ofh:
             return "PROGRESS", 47, "ocr:forfeit", ofh[0], ofh[1]
+    elif st == "MAP":
+        rh = match_ms("mirror/reward_hdr", frame, rect, (180, 40, 1080, 210), 0.74)
+        if rh:
+            return "REWARD_CARD", 41, "mirror/reward_hdr", rh[0], rh[1]
+        mh = match_ms("mirror/mounting_trials", frame, rect, (80, 460, 1500, 700), 0.74)
+        if mh:
+            return "REWARD_GIFTS", 42, "mirror/mounting_trials", mh[0], mh[1]
     return hit
 
 def classify(frame, last_state=None, rect=None):

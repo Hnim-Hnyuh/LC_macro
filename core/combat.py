@@ -126,7 +126,11 @@ def combat_loop(log, timeout=600, exit_check=None):
             if not in_load:
                 in_load, load_left = True, random.randint(1, 2)
             if load_left > 0:
-                tap_random(rect, (2, 5), (0.1, 0.2), log, "Now Loading tap")
+                tap_random(
+                    rect, (2, 5), (0.1, 0.2), log, "Now Loading tap",
+                    zone=(0.18, 0.52, 0.08, 0.22),
+                    stop_if=lambda: not find("now_loading", 0.72, rect=rect),
+                )
                 load_left -= 1
                 sleep(0.6)
             else:

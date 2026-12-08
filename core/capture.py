@@ -83,13 +83,36 @@ def load_tpl(name, log=None):
     tpl_cache[name] = cv2.imread(p, cv2.IMREAD_GRAYSCALE)
     return tpl_cache[name]
 
-def _match_tpl(g, tpl, s=1.0):
+screen_profile = {"rect": None, "w": BASE[0], "h": BASE[1], "aspect": BASE[0] / float(BASE[1]), "fx": 1.0, "fy": 1.0}
+
+def scan_screen_profile(rect=None, log=None):
+    """Scan player's game client aspect ratio vs BASE (1532x814) and calibrate template (fx, fy)."""
+    r = rect or get_rect()
+    w, h = max(1, int(r[2])), max(1, int(r[3]))
+    base_ar = BASE[0] / float(BASE[1])
+    rect_ar = w / float(h)
+    if abs(rect_ar - base_ar) / base_ar < 0.02:
+        fx, fy = 1.0, 1.0
+    elif rect_ar < base_ar:
+        fx, fy = 1.0, rect_ar / base_ar
+    else:
+        fx, fy = base_ar / rect_ar, 1.0
+    changed = (screen_profile["w"] != w or screen_profile["h"] != h)
+    screen_profile.update({"rect": tuple(r), "w": w, "h": h, "aspect": rect_ar, "fx": fx, "fy": fy})
+    if changed:
+        scale_cache.clear()
+        if log:
+            log(f"Screen profile: {w}x{h} (AR={rect_ar:.3f} vs BASE={base_ar:.3f}) -> scale=({fx:.3f},{fy:.3f})")
+    return dict(screen_profile)
+
+def _match_tpl(g, tpl, s=1.0, fx=1.0, fy=1.0):
     th, tw = tpl.shape[:2]
-    if abs(s - 1.0) > 0.015:
-        tw, th = max(4, int(round(tw * s))), max(4, int(round(th * s)))
+    sx, sy = s * fx, s * fy
+    if abs(sx - 1.0) > 0.015 or abs(sy - 1.0) > 0.015:
+        tw, th = max(4, int(round(tw * sx))), max(4, int(round(th * sy)))
         if th > g.shape[0] or tw > g.shape[1]:
             return None, -1.0, (0, 0), tw, th
-        tpl = cv2.resize(tpl, (tw, th), interpolation=cv2.INTER_AREA if s < 1.0 else cv2.INTER_LINEAR)
+        tpl = cv2.resize(tpl, (tw, th), interpolation=cv2.INTER_AREA if (sx < 1.0 or sy < 1.0) else cv2.INTER_LINEAR)
     elif th > g.shape[0] or tw > g.shape[1]:
         return None, -1.0, (0, 0), tw, th
     res = cv2.matchTemplate(g, tpl, cv2.TM_CCOEFF_NORMED)
@@ -116,30 +139,45 @@ def find(name, thr=None, all=False, log=None, bright=None, frame=None, rect=None
     if roi:
         ox, oy, rx2, ry2 = max(0, roi[0]), max(0, roi[1]), min(g.shape[1], roi[2]), min(g.shape[0], roi[3])
         g = g[oy:ry2, ox:rx2]
-    ckey = (name, rect[2], rect[3]) if raw else (name, BASE[0], BASE[1])
-    s0 = scale if scale is not None else (scale_cache.get(ckey) or (scale_cache.get(("_raw", rect[2], rect[3]), 1.0) if raw else 1.0))
-    res, mv, ml, tw, th = _match_tpl(g, tpl, s0)
-    best_s = s0
-    if mv < thr and scale is None:
+    prof = scan_screen_profile(rect) if not raw else {"fx": 1.0, "fy": 1.0}
+    pfx, pfy = (1.0, 1.0) if raw else (prof["fx"], prof["fy"])
+    ckey = (name, rect[2], rect[3]) if raw else (name, rect[2], rect[3], BASE[0], BASE[1])
+    cached = scale_cache.get(ckey)
+    if scale is not None:
+        s0, fx0, fy0 = float(scale), pfx, pfy
+    elif isinstance(cached, tuple) and len(cached) == 3:
+        s0, fx0, fy0 = cached
+    elif cached is not None:
+        s0, fx0, fy0 = float(cached), pfx, pfy
+    else:
+        s0 = scale_cache.get(("_raw", rect[2], rect[3]), 1.0) if raw else 1.0
+        fx0, fy0 = pfx, pfy
+    res, mv, ml, tw, th = _match_tpl(g, tpl, s0, fx0, fy0)
+    best_s, best_fx, best_fy = s0, fx0, fy0
+    ar_diff = (abs(pfx - 1.0) > 0.02 or abs(pfy - 1.0) > 0.02)
+    if scale is None and (mv < thr or (all and ar_diff and mv < 0.85)):
         if raw:
             est = rect[3] / 860.0
-            cands = (est, rect[3] / BASE[1], 1.0, est * 0.94, est * 1.06, est * 0.88, est * 1.12, 0.75, 0.85, 0.92, 1.08, 1.18, 1.28, 1.40)
-        elif mv >= 0.48:
-            cands = (1.0, 0.93, 1.07, 0.96, 1.04)
+            cands = [(s, 1.0, 1.0) for s in (est, rect[3] / BASE[1], 1.0, est * 0.94, est * 1.06, est * 0.88, est * 1.12, 0.75, 0.85, 0.92, 1.08, 1.18, 1.28, 1.40)]
+        elif mv >= 0.45 or ar_diff:
+            cands = []
+            if ar_diff:
+                cands.extend([(1.0, pfx, pfy), (1.0, 1.0, 1.0), (0.93, pfx, pfy), (1.07, pfx, pfy), (0.96, pfx, pfy), (1.04, pfx, pfy)])
+            cands.extend([(1.0, 1.0, 1.0), (0.93, 1.0, 1.0), (1.07, 1.0, 1.0), (0.96, 1.0, 1.0), (1.04, 1.0, 1.0)])
         else:
-            cands = ()
-        tried = [s0]
-        for s in cands:
-            if not (0.45 <= s <= 2.2) or any(abs(s - t) < 0.02 for t in tried):
+            cands = []
+        tried = [(s0, fx0, fy0)]
+        for s, fx, fy in cands:
+            if not (0.45 <= s <= 2.2) or any(abs(s - ts) < 0.02 and abs(fx - tfx) < 0.02 and abs(fy - tfy) < 0.02 for ts, tfx, tfy in tried):
                 continue
-            tried.append(s)
-            r2, v2, l2, w2, h2 = _match_tpl(g, tpl, s)
+            tried.append((s, fx, fy))
+            r2, v2, l2, w2, h2 = _match_tpl(g, tpl, s, fx, fy)
             if v2 > mv:
-                res, mv, ml, tw, th, best_s = r2, v2, l2, w2, h2, s
-            if mv >= thr:
+                res, mv, ml, tw, th, best_s, best_fx, best_fy = r2, v2, l2, w2, h2, s, fx, fy
+            if mv >= thr and not (all and ar_diff and mv < 0.85):
                 break
         if mv >= thr:
-            scale_cache[ckey] = best_s
+            scale_cache[ckey] = (best_s, best_fx, best_fy)
             if raw:
                 scale_cache[("_raw", rect[2], rect[3])] = best_s
     if res is None:

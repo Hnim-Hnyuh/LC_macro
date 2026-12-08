@@ -3,7 +3,7 @@
 | ID | Status | Note |
 | :--- | :--- | :--- |
 | CR-1 | **APPLIED** | Added "Mirror Dungeon" button in `limbus_macro.py` |
-| CR-2 | PENDING | Optional `clicks=None` in `wait_click` |
+| CR-2 | **APPLIED** | Optional `clicks=None` in `wait_click` + `clicks=1` & OCR `Daily Count` guard in `charge()` |
 | CR-3 | **APPLIED** | Timeout + `exit_check` (MAP/REWARD/DEFEAT) in `combat_loop` |
 | CR-4 | **APPLIED** | Unified `TPL` registry table in `core/capture.py` |
 | CR-5 | **APPLIED** | Filled `requirements.txt`, removed `__pycache__` and 4 unused assets |

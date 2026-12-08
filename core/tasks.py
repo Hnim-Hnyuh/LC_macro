@@ -1,4 +1,4 @@
-import random, time
+import random, re, time
 import cv2
 from core import state as st_mod
 from core.state import BASE, STATE_PATH, click_lock, load_state, save_json, stop_ev
@@ -21,6 +21,21 @@ def dismiss(log):
     ok = find("result_ok", log=log, rect=rect)
     click(*ok) if ok else click(rect[0] + rect[2] // 2, rect[1] + rect[3] // 2)
 
+def _read_daily_count(frame):
+    """Read 'X/10' Daily Count on the Use Lunacy modal via OCR; returns int X or None."""
+    try:
+        from mirror import ocr
+        lines = ocr.read_lines(frame, (680, 240, 1100, 460), min_conf=0.50)
+    except Exception:
+        return None
+    for txt, _, _ in lines:
+        m = re.search(r"(\d+)\s*/\s*10", txt)
+        if m:
+            val = int(m.group(1))
+            if 0 <= val <= 10:
+                return val
+    return None
+
 def charge(n, log):
     while not stop_ev.is_set():
         st = load_state()
@@ -38,15 +53,33 @@ def charge(n, log):
                 return log(f"Abort charge: {e}")
         if not req(wait_find("recharge_text", 4, log=log), "recharge_text", "charge", log):
             return
-        if find("daily_count_2", 0.83, log=log):
+        rect = get_rect()
+        fr = grab(rect)
+        dc = _read_daily_count(fr)
+        if dc is not None:
+            if dc > st["charges"]:
+                st["charges"] = dc
+                save_json(STATE_PATH, st)
+                st_mod.on_state()
+            if dc >= n:
+                log(f"Daily Count {dc}/10 reached (limit {n}), stop charging")
+                break
+        elif n <= 2 and find("daily_count_2", 0.83, log=log, frame=fr, rect=rect):
             st["charges"] = max(st["charges"], 2)
             save_json(STATE_PATH, st)
             st_mod.on_state()
             log("Daily Count 2/10 reached, stop charging")
             break
-        wait_click("confirm", log=log)
+        wait_click("confirm", log=log, clicks=1)
         sleep(1.5)
-        st["charges"] += 1
+        dc_after = _read_daily_count(grab(get_rect()))
+        if dc_after is not None and dc is not None and dc_after <= dc:
+            sleep(0.8)
+            dc_after = _read_daily_count(grab(get_rect()))
+            if dc_after is not None and dc_after <= dc:
+                log(f"Abort charge: Daily Count stayed {dc_after}/10 after confirm")
+                break
+        st["charges"] = max(st["charges"] + 1, dc_after) if dc_after is not None else st["charges"] + 1
         save_json(STATE_PATH, st)
         log(f"Charged ({st['charges']}/{n})")
         st_mod.on_state()
@@ -60,7 +93,7 @@ def charge(n, log):
         wait_click("energy_bar", log=log)
     if wait_find("btn_max", 4, log=log):
         wait_click("btn_max", log=log)
-        wait_click("confirm", log=log)
+        wait_click("confirm", log=log, clicks=1)
         sleep(1.5)
         log("Assembled all Enkephalin Modules")
     else:

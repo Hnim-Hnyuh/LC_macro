@@ -38,7 +38,7 @@ DEF_MCFG = {
     "unknown_timeout": 20,
     "same_state_timeout": 60,
     "max_runtime_min": 60,
-    "tick_sec": 0.4,
+    "tick_sec": 0.5,
 }
 
 def load_mcfg():

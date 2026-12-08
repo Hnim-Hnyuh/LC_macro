@@ -12,11 +12,16 @@ TOGGLE_ROI = (940, 10, 1220, 95)
 REFRESH_ROI = (1180, 10, 1430, 95)
 PACK_ROW_ROI = (80, 180, 1460, 660)
 
+ACTION_DELAY = 0.5
+
 def _b2s(bx, by, rect):
     return rect[0] + int(bx * rect[2] / lm.BASE[0]), rect[1] + int(by * rect[3] / lm.BASE[1])
 
+def _s2b(sx, sy, rect):
+    return int((sx - rect[0]) * lm.BASE[0] / max(1, rect[2])), int((sy - rect[1]) * lm.BASE[1] / max(1, rect[3]))
+
 def _m2_delay():
-    return random.uniform(0.05, 0.2)
+    return random.uniform(ACTION_DELAY, ACTION_DELAY + 0.25)
 
 class RunCtx:
     def __init__(self, mcfg, logger, tap_safe):
@@ -42,9 +47,10 @@ class RunCtx:
             pt = lm.jitter_pt(label, pt[0], pt[1], rect or lm.get_rect())
         self.logger.log(step, self.floor, state, f"{'[DRY] ' if self.dry else ''}click {label}", score=score, pt=pt)
         if not self.dry:
+            eff_delay = max(ACTION_DELAY, delay) if delay is not None else ACTION_DELAY
             with lm.click_lock:
                 lm.human_move(pt[0], pt[1], dur=random.uniform(0.15, 0.30))
-            lm.click(pt[0], pt[1], times=times, delay=delay, gap=gap, label=label)
+            lm.click(pt[0], pt[1], times=times, delay=eff_delay, gap=gap, label=label)
         return True
 
 def confirm_once(ctx, step, state, names, roi=None, thr=0.74, timeout=6, frame=None, rect=None, delay=None, ocr_text="confirm"):
@@ -128,8 +134,9 @@ def h_team_select(ctx, fr, rect, step, st, name, pt, sc):
     lm.sleep(_m2_delay())
     ctx.act_click(4, st, "mirror/confirm_team", pt, score=sc, times=1, delay=_m2_delay(), rect=rect)
     # Handle optional "average level lower than recommended -> Proceed anyway?" popup
-    lm.sleep(0.45)
-    confirm_once(ctx, 4, st, ["mirror/confirm_grace", "confirm", "mirror/confirm_gift"], roi=(680, 480, 1240, 740), thr=0.72, timeout=2.0, delay=_m2_delay())
+    lm.sleep(ACTION_DELAY)
+    if confirm_once(ctx, 4, st, ["mirror/confirm_grace", "confirm", "mirror/confirm_gift"], roi=(680, 480, 1240, 740), thr=0.72, timeout=2.0, delay=_m2_delay()):
+        lm.sleep(ACTION_DELAY)
     return True
 
 def _ea_btn(fr, rect, tpl_name, min_bright=150):
@@ -339,10 +346,16 @@ def h_loading(ctx, fr, rect, step, st, name, pt, sc):
         if ctx.dry:
             ctx.logger.log(21, ctx.floor, st, "[DRY] Now Loading tap_random")
         else:
-            lm.tap_random(rect, (2, 5), (0.1, 0.2), lambda m: ctx.logger.log(21, ctx.floor, st, m), "Now Loading tap")
+            lm.tap_random(
+                rect, (2, 5), (0.1, 0.2),
+                lambda m: ctx.logger.log(21, ctx.floor, st, m),
+                "Now Loading tap",
+                zone=(0.18, 0.52, 0.08, 0.22),
+                stop_if=lambda: not lm.find("now_loading", 0.72, rect=rect),
+            )
         ctx.load_left -= 1
     if not ctx.dry:
-        lm.sleep(0.5)
+        lm.sleep(ACTION_DELAY)
     return True
 
 def h_gift_choice(ctx, fr, rect, step, st, name, pt, sc):
@@ -383,13 +396,13 @@ def h_map(ctx, fr, rect, step, st, name, pt, sc):
     bgr = getattr(ctx, "dry_bgr", None) if ctx.dry else _grab_bgr(rect)
     nodes = mapnav.detect_nodes(fr, rect, bgr=bgr)
     # If Boss (Col 6) is still off the right edge at floor start (C0), gently pan camera right once so full DP can plan from C0 -> Boss
-    if not ctx.map_panned and not any(n["kind"] == "boss" for n in nodes):
+    if not ctx.map_panned and nodes and not any(n["kind"] == "boss" for n in nodes):
         p1, p2 = _b2s(1080, 400, rect), _b2s(720, 400, rect)
         ctx.logger.log(17, ctx.floor, st, f"{'[DRY] ' if ctx.dry else ''}pan map right to reveal boss", pt=p1)
         ctx.map_panned = True
         if not ctx.dry:
             lm.drag(p1[0], p1[1], p2[0], p2[1], dur=0.35, hold=0.15)
-            lm.sleep(0.35)
+            lm.sleep(ACTION_DELAY)
             fr = lm.grab(rect)
             bgr = _grab_bgr(rect)
             nodes = mapnav.detect_nodes(fr, rect, bgr=bgr)
@@ -539,9 +552,10 @@ def h_event_check(ctx, fr, rect, step, st, name, pt, sc):
 
 def h_shop(ctx, fr, rect, step, st, name, pt, sc):
     shop_logic(ctx, fr, rect)
-    ctx.act_click(36, st, "mirror/leave_btn", pt, score=sc, delay=0.45, rect=rect)
+    ctx.act_click(36, st, "mirror/leave_btn", pt, score=sc, delay=ACTION_DELAY, rect=rect)
     if not ctx.dry:
-        confirm_once(ctx, 37, st, ["mirror/confirm_grace", "confirm", "mirror/confirm_gift"], roi=(640, 460, 1280, 760), thr=0.72, timeout=2.0, delay=0.45)
+        if confirm_once(ctx, 37, st, ["mirror/confirm_grace", "confirm", "mirror/confirm_gift"], roi=(640, 460, 1280, 760), thr=0.72, timeout=2.0, delay=ACTION_DELAY):
+            lm.sleep(ACTION_DELAY)
     return True
 
 def h_shop_leave_confirm(ctx, fr, rect, step, st, name, pt, sc):
@@ -580,6 +594,14 @@ def _roman_rank(patch):
     return total
 
 def h_reward_card(ctx, fr, rect, step, st, name, pt, sc):
+    # Guard against accidental "You have not selected a reward yet. Continue without choosing a reward?" popup
+    if ocr.find_text(fr, ("not selected", "without choosing"), roi=(360, 260, 1180, 520), rect=rect, min_conf=0.45):
+        ch = ocr.find_text(fr, "cancel", roi=(450, 470, 820, 590), rect=rect, min_conf=0.45)
+        cpt = ch[0] if ch else _b2s(644, 527, rect)
+        ctx.act_click(41, st, "popup_cancel", cpt, score=ch[1] if ch else None, delay=ACTION_DELAY, rect=rect)
+        if not ctx.dry:
+            lm.sleep(ACTION_DELAY)
+        return True
     # Locate Roman numeral strokes strictly inside badge row (y in 232..276, above card icons & below card top border)
     y0, y1, x0, x1 = 232, 276, 220, 1310
     band = fr[y0:y1, x0:x1]
@@ -613,21 +635,36 @@ def h_reward_card(ctx, fr, rect, step, st, name, pt, sc):
         ctx.logger.log(41, ctx.floor, st, f"pick reward card rank={best[0]} (of {len(cards)})", pt=_b2s(cx, cy, rect))
     else:
         cx, cy = 580, 400
-    ctx.act_click(41, st, "reward_card", _b2s(cx, cy, rect), delay=0.35, rect=rect)
-    return confirm_once(ctx, 41, st, ["mirror/confirm_reward", "confirm", "mirror/confirm_gift"], roi=(550, 520, 1250, 780), frame=fr if ctx.dry else None, rect=rect, timeout=4, delay=0.45)
+    ctx.act_click(41, st, "reward_card", _b2s(cx, cy, rect), delay=ACTION_DELAY, rect=rect)
+    ok = confirm_once(ctx, 41, st, ["mirror/confirm_reward", "confirm", "mirror/confirm_gift"], roi=(550, 520, 1250, 780), frame=fr if ctx.dry else None, rect=rect, timeout=4, delay=ACTION_DELAY)
+    if ok and not ctx.dry:
+        lm.sleep(ACTION_DELAY)
+    return ok
 
 def h_reward_gifts(ctx, fr, rect, step, st, name, pt, sc):
-    # S42: dynamically detect 1/2/3/4 reward gift cards via "Acquire E.G.O Gift" headers & read Select 0/N count
+    # S42: aspect-calibrated multi-signal card detection (acquire_gift + mounting_trials + OCR) for 1/2/3/4 cards
     import re
-    hdrs = lm.find("mirror/acquire_gift", 0.72, all=True, frame=fr, rect=(0, 0, lm.BASE[0], lm.BASE[1]), roi=(80, 140, 1460, 290)) or []
-    hdrs = sorted(hdrs, key=lambda p: p[0])
-    # Deduplicate headers within 120px horizontally
+    anchors = []
+    for tpl_name, roi in (("mirror/acquire_gift", (80, 140, 1460, 290)), ("mirror/mounting_trials", (80, 440, 1480, 560))):
+        pts = lm.find(tpl_name, 0.72, all=True, frame=fr, rect=rect, roi=roi) or []
+        for sx, sy in pts:
+            bx, _ = _s2b(sx, sy, rect)
+            anchors.append(bx)
+    if len(anchors) < 2:
+        for txt, (bx, _), _ in ocr.read_lines(fr, roi=(80, 140, 1460, 560), min_conf=0.45):
+            low = txt.lower()
+            if "acquire" in low or "mounting" in low:
+                anchors.append(bx)
+    anchors.sort()
+    # Deduplicate horizontal anchors belonging to the same card (card width ~310px in BASE)
     uniq = []
-    for hx, hy in hdrs:
-        if not uniq or hx - uniq[-1][0] > 120:
-            uniq.append((hx, hy))
-    if len(uniq) >= 2:
-        slots = [(max(0, hx - 210), min(lm.BASE[0], hx + 90), max(80, hx - 60)) for hx, _ in uniq]
+    for bx in anchors:
+        if not uniq or bx - uniq[-1] > 140:
+            uniq.append(bx)
+        else:
+            uniq[-1] = (uniq[-1] + bx) // 2
+    if uniq:
+        slots = [(max(0, bx - 210), min(lm.BASE[0], bx + 90), max(80, bx - 60)) for bx in uniq]
     else:
         slots = [(115, 425, 270), (445, 755, 600), (775, 1085, 930), (1105, 1415, 1260)]
     need = None
@@ -650,17 +687,21 @@ def h_reward_gifts(ctx, fr, rect, step, st, name, pt, sc):
             pen = 10.0
         else:
             pen = 0.0
-        scored.append((pen, i, cx))
-    scored.sort(key=lambda t: (t[0], t[1]))
+        owned = 1 if ocr.find_text(fr, "owned", roi=(max(0, x1 - 20), 140, x2, 235), rect=rect, min_conf=0.50) else 0
+        scored.append((pen, owned, i, cx))
+    scored.sort(key=lambda t: (t[0], t[1], t[2]))
     picks = scored[:need]
-    ctx.logger.log(42, ctx.floor, st, f"pick {need} gifts least MaxHP: {[(p[1]+1, p[0]) for p in picks]}")
-    for _, idx, cx in picks:
-        ctx.act_click(42, st, f"reward_gift_{idx+1}", _b2s(cx, 380, rect), delay=0.3, rect=rect)
+    ctx.logger.log(42, ctx.floor, st, f"pick {need} gifts least MaxHP: {[(p[2]+1, p[0]) for p in picks]}")
+    for _, _, idx, cx in picks:
+        ctx.act_click(42, st, f"reward_gift_{idx+1}", _b2s(cx, 380, rect), delay=ACTION_DELAY, rect=rect)
     sh = match_ms("mirror/gift_select", fr if ctx.dry else lm.grab(rect), rect, GIFT_BTN_ROI, 0.74)
     if not sh:
         ctx.logger.log(42, ctx.floor, st, f"gift_select not found (best={lm.last_score.get('mirror/gift_select')})")
         return False
-    return ctx.act_click(42, st, "mirror/gift_select", sh[0], score=sh[1], delay=0.45, rect=rect)
+    ok = ctx.act_click(42, st, "mirror/gift_select", sh[0], score=sh[1], delay=ACTION_DELAY, rect=rect)
+    if ok and not ctx.dry:
+        lm.sleep(ACTION_DELAY)
+    return ok
 
 def h_progress(ctx, fr, rect, step, st, name, pt, sc):
     fh = match_ms("mirror/forfeit", fr, rect, (260, 380, 1260, 740), 0.74)
