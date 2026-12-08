@@ -43,7 +43,7 @@ class RunCtx:
         self.load_left = 0
 
     def act_click(self, step, state, label, pt, score=None, times=1, delay=None, gap=None, rect=None):
-        if (label in lm.JITTER_BTNS or "confirm" in label.lower()) and pt is not None:
+        if lm.should_jitter(label) and pt is not None:
             pt = lm.jitter_pt(label, pt[0], pt[1], rect or lm.get_rect())
         self.logger.log(step, self.floor, state, f"{'[DRY] ' if self.dry else ''}click {label}", score=score, pt=pt)
         if not self.dry:
@@ -325,18 +325,19 @@ def h_theme_pack(ctx, fr, rect, step, st, name, pt, sc):
                 break
     if not phit:
         # Fallback: leftmost pack when refreshes exhausted (0/3) and no priority pack found
-        pick_pt = _b2s(265, 420, rect)
+        pick_pt = lm.jitter_pt("pack_leftmost", *_b2s(265, 420, rect), rect)
         ctx.logger.log(13, f, st, f"{'[DRY] ' if ctx.dry else ''}pack {primary} missing (0/3, best={lm.last_score.get(pack_tpl)}), drag leftmost", pt=pick_pt)
     else:
-        pick_pt = phit[0]
+        pick_pt = lm.jitter_pt(f"mirror/{chosen_pack}", phit[0][0], phit[0][1], rect)
         ctx.logger.log(12, f, st, f"{'[DRY] ' if ctx.dry else ''}drag pack {chosen_pack} down", score=phit[1], pt=pick_pt)
     ctx.refreshes = 0
     if not ctx.dry:
         with lm.click_lock:
             lm.human_move(pick_pt[0], pick_pt[1], dur=random.uniform(0.15, 0.30))
-        dy = int(210 * rect[3] / lm.BASE[1])
-        lm.drag(pick_pt[0], pick_pt[1], pick_pt[0], pick_pt[1] + dy, dur=0.35, hold=0.12)
-        lm.sleep(0.5)
+        dx_end = int(random.randint(-18, 18) * rect[2] / lm.BASE[0])
+        dy = int(random.randint(195, 235) * rect[3] / lm.BASE[1])
+        lm.drag(pick_pt[0], pick_pt[1], pick_pt[0] + dx_end, pick_pt[1] + dy, dur=0.35, hold=0.12)
+        lm.sleep(ACTION_DELAY)
     return True
 
 def h_loading(ctx, fr, rect, step, st, name, pt, sc):

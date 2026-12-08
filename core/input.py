@@ -1,5 +1,5 @@
 import ctypes, math, random, time
-from core.state import BASE, JITTER_BTNS, P, U32, cfg, click_lock, last_clicks, last_scale, last_score, stop_ev
+from core.state import BASE, JITTER_BTNS, JITTER_KEYWORDS, P, U32, cfg, click_lock, last_clicks, last_scale, last_score, stop_ev
 from core.capture import fb_pt, get_rect, load_tpl, wait_find
 
 # --- CR-10: Raw Win32 SendInput via ctypes (replaces pyautogui) ---
@@ -152,11 +152,43 @@ def can_miss_click(label):
     low = str(label or "").lower()
     return not any(k in low for k in NO_MISS_KEYWORDS)
 
-def jitter_pt(name, cx, cy, rect, raw=False):
+JITTER_FALLBACK_BOX = (
+    ("pack", None, (160, 220)),
+    ("refresh", "mirror/refresh_03", (150, 48)),
+    ("claim", "mirror/claim_rewards", (180, 56)),
+    ("refuse", "mirror/gift_refuse", (170, 52)),
+    ("select", "mirror/gift_select", (170, 52)),
+    ("skip", "mirror/skip_red", (170, 56)),
+    ("confirm", "confirm", (170, 48)),
+)
+
+def should_jitter(label):
+    if not label:
+        return False
+    if label in JITTER_BTNS:
+        return True
+    low = str(label).lower()
+    return any(k in low for k in JITTER_KEYWORDS)
+
+def _jitter_box(name):
     tpl = load_tpl(name)
-    if tpl is None:
+    if tpl is not None:
+        return tpl.shape[1], tpl.shape[0]
+    low = str(name or "").lower()
+    for kw, alias, box in JITTER_FALLBACK_BOX:
+        if kw in low:
+            if alias:
+                atpl = load_tpl(alias)
+                if atpl is not None:
+                    return atpl.shape[1], atpl.shape[0]
+            return box
+    return None
+
+def jitter_pt(name, cx, cy, rect, raw=False):
+    box = _jitter_box(name)
+    if box is None:
         return cx, cy
-    th, tw = tpl.shape[:2]
+    tw, th = box
     sc = last_scale.get(name, 1.0)
     sx, sy = (sc, sc) if raw else (rect[2] / BASE[0], rect[3] / BASE[1])
     half_x, half_y = max(4.0, tw * sx * 0.48), max(3.0, th * sy * 0.46)
@@ -253,7 +285,7 @@ def wait_click(name, timeout=8, log=None, clicks=None):
         raise TimeoutError(f"Timeout: {name} (best={last_score.get(name)})")
     if log and last_score.get(name, 1) < 0.72 and name in cfg["fallback"]:
         log(f"Fallback: {name}")
-    if name in JITTER_BTNS:
+    if should_jitter(name):
         pt = jitter_pt(name, *pt, rect)
     if name == "drive":
         click(*pt, times=2 if clicks is None else clicks, gap=0.67, label=name)

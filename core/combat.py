@@ -2,7 +2,7 @@ import os, random, time
 import cv2
 from core.state import ASSETS_DIR, BASE, TEAM_MARKS, click_lock, last_scale, last_score, stop_ev
 from core.capture import find, get_rect, grab, grab_raw, req, wait_find
-from core.input import click, drag, move_abs, press_key, sleep, tap_random
+from core.input import click, drag, jitter_pt, move_abs, press_key, sleep, tap_random
 
 def _team_list_geom(hdr_y, rect_h):
     """Compute TEAMS list geometry proportionally to client height (39.8px/slot at 814px height)."""
@@ -172,7 +172,8 @@ def combat_loop(log, timeout=600, exit_check=None):
             pt = req(wait_find("victory_confirm", 6, 0.72, log=log) or wait_find("confirm", 3, 0.72, log=log), "victory_confirm", "victory", log)
             if not pt:
                 return False
-            click(*pt, random.randint(1, 5))
+            pt = jitter_pt("victory_confirm", *pt, rect)
+            click(*pt, random.randint(1, 5), label="victory_confirm")
             log("Victory confirmed")
             in_load = False
             for _ in range(4):

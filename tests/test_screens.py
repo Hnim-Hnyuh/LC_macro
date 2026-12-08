@@ -1056,5 +1056,37 @@ class TestMirrorM1(unittest.TestCase):
         for _ in range(20):
             self.assertGreaterEqual(mh._m2_delay(), 0.5)
 
+    def test_jitter_pt_covers_packs_refuse_skip_confirm_refresh_select_claim(self):
+        import copy, random, threading
+        from unittest.mock import patch
+        rect = (0, 0, lm.BASE[0], lm.BASE[1])
+        targets = [
+            "mirror/pack_flatbroke", "pack_leftmost",
+            "mirror/gift_refuse",
+            "mirror/skip_red", "skip_battle", "thread_skip_battle",
+            "confirm", "victory_confirm", "ocr:confirm", "mirror/confirm_team",
+            "refresh_1", "mirror/refresh_03",
+            "mirror/gift_select",
+            "mirror/claim_rewards", "ocr:claim_rewards", "mirror/claim_5",
+        ]
+        random.seed(123)
+        for lbl in targets:
+            self.assertTrue(lm.should_jitter(lbl), f"Expected should_jitter({lbl})=True")
+            pts = [lm.jitter_pt(lbl, 700, 400, rect) for _ in range(30)]
+            self.assertGreaterEqual(len(set(pts)), 10, f"Expected real jitter spread for {lbl}, got {set(pts)}")
+
+        # Pack drag in h_theme_pack must route pick_pt through jitter_pt
+        c = copy.deepcopy(DEF_MCFG)
+        c["dry_run"] = True
+        logs = []
+        ctx = RunCtx(c, MirrorLogger(gui_log=logs.append, save_debug_png=False), threading.Event())
+        fr = np.zeros((lm.BASE[1], lm.BASE[0]), dtype=np.uint8)
+        jcalls = []
+        orig_jp = lm.jitter_pt
+        with patch.object(lm, "jitter_pt", side_effect=lambda *a, **kw: (jcalls.append(a[0]), orig_jp(*a, **kw))[1]), \
+             patch("mirror.handlers._find_theme_pack", return_value=((760, 420), 0.95)):
+            HANDLERS["THEME_PACK"](ctx, fr, rect, 12, "THEME_PACK", "mirror/theme_hdr_f1", (760, 140), 0.95)
+        self.assertTrue(any("pack" in str(lbl) for lbl in jcalls), f"Expected pack drag to call jitter_pt, got {jcalls}")
+
 if __name__ == "__main__":
     unittest.main()
