@@ -1,0 +1,7 @@
+mirror dungeon:
+- thêm pack (optional)
+- chọn keyword
+- update shop (mua, bán, fuse, nâng cấp)
+- đi tầng 5
+- chọn phần thưởng/debuffs thì vẫn đang chọn ngẫu nhiên thay vì cái nào + ít % máu 
+Overall: thiết kế lại UI

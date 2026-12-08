@@ -1,0 +1,71 @@
+{
+  "team_id": 10,
+  "sinners": [
+    10,
+    2,
+    9,
+    3,
+    4,
+    5,
+    11,
+    8,
+    0,
+    6
+  ],
+  "enhance_all": {
+    "plus": false,
+    "plus2": false
+  },
+  "graces": [
+    false,
+    false,
+    true,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    true
+  ],
+  "keyword": "Pierce",
+  "gift_slots": [
+    1,
+    3
+  ],
+  "keywords": {
+    "Pierce": {
+      "tpl": "mirror/kw_pierce",
+      "gifts": [
+        1,
+        3
+      ]
+    }
+  },
+  "floors": [
+    {
+      "pack": "pack_flatbroke",
+      "mode": "normal"
+    },
+    {
+      "pack": "pack_hells",
+      "mode": "keep"
+    },
+    {
+      "pack": "pack_hatred",
+      "mode": "hard"
+    }
+  ],
+  "floors_to_run": 3,
+  "runs": 1,
+  "dry_run": false,
+  "start_from_current": true,
+  "auto_charge_before_claim": false,
+  "shop_auto_buy": false,
+  "shop_max_buys": 2,
+  "save_debug_png": true,
+  "unknown_timeout": 20,
+  "same_state_timeout": 60,
+  "max_runtime_min": 60,
+  "tick_sec": 0.4
+}

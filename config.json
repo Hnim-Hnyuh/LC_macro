@@ -1,0 +1,48 @@
+{
+  "delay": 0.8,
+  "reset_hour": 7,
+  "team_slot_h": 48.4,
+  "fallback": {
+    "energy_bar": [
+      0.3,
+      0.934
+    ],
+    "drive": [
+      0.768,
+      0.919
+    ],
+    "luxcavation": [
+      0.344,
+      0.16
+    ]
+  },
+  "tasks": {
+    "charge": {
+      "en": false,
+      "n": 2
+    },
+    "skip10": {
+      "en": false,
+      "n": 1
+    },
+    "thread": {
+      "en": false,
+      "n": 1
+    }
+  },
+  "combat": {
+    "team_id": 10,
+    "sinners": [
+      10,
+      2,
+      9,
+      3,
+      4,
+      5,
+      11,
+      8,
+      0,
+      6
+    ]
+  }
+}
