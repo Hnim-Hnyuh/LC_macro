@@ -5,6 +5,7 @@ NODE_TPLS = [
     ("start", "mirror/node_start", 0.50, False),
     ("boss", "mirror/node_boss", 0.65, False),
     ("boss", "mirror/node_boss_r", 0.65, False),
+    ("boss", "mirror/node_boss_shield", 0.78, False),
     ("shop", "mirror/node_shop", 0.56, False),
     ("shop", "mirror/node_shop_r", 0.56, False),
     ("question", "mirror/node_question", 0.68, True),
@@ -58,6 +59,21 @@ def detect_nodes(frame, rect=None, bgr=None):
                 existing["tpl"] = "mirror/node_danger_a"
         else:
             nodes.append({"id": len(nodes), "kind": kind, "tpl": "mirror/node_danger_a" if has_gift else "mirror/node_sword", "x": nx, "y": ny, "reachable": False})
+    # Fallback: if no boss detected yet, promote rightmost GiftBox+Coin node with bright-red boss icon underneath
+    if bgr is not None and not any(n["kind"] == "boss" for n in nodes):
+        hsv_b = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+        dangers = [n for n in nodes if n["kind"] == "danger"]
+        if dangers:
+            rmost = max(nodes, key=lambda n: n["x"])
+            if rmost["kind"] == "danger":
+                bx = int((rmost["x"] - rect[0]) * lm.BASE[0] / rect[2])
+                by = int((rmost["y"] - rect[1]) * lm.BASE[1] / rect[3])
+                p = hsv_b[max(0, by - 30):min(lm.BASE[1], by + 35), max(0, bx - 36):min(lm.BASE[0], bx + 36)]
+                if p.size > 0:
+                    red_px = int(np.count_nonzero(((p[:, :, 0] <= 10) | (p[:, :, 0] >= 170)) & (p[:, :, 1] >= 140) & (p[:, :, 2] >= 110)))
+                    if red_px >= 120:
+                        rmost["kind"] = "boss"
+                        rmost["tpl"] = "mirror/node_boss_shield"
     # Detect glowing cyan (Normal) or bright orange/red (Hard) reachable hexagons right of the train
     st = next((n for n in nodes if n["kind"] == "start"), None)
     if bgr is not None and st is not None:

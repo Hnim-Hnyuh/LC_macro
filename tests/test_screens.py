@@ -263,7 +263,7 @@ class TestMirrorM1(unittest.TestCase):
         self.assertEqual(st, "MAP")
         self.assertTrue(HANDLERS[st](ctx, fr19, rect, step, st, name, pt, sc))
         self.assertTrue(ctx.map_zoomed)
-        self.assertTrue(any("zoom out x3" in l for l in logs))
+        self.assertTrue(any("zoom out x4" in l for l in logs))
         self.assertTrue(any("plan len=7 q=2" in l for l in logs))
         self.assertTrue(any("click mirror/node_sword" in l for l in logs))
 
@@ -894,9 +894,9 @@ class TestMirrorM1(unittest.TestCase):
 
     def test_should_pan_map_right_when_boss_missing_on_first_view(self):
         import copy, threading
-        # Synthetic MAP with start + question, but NO boss visible yet -> must pan camera right to reveal Boss
+        # Synthetic branching MAP with start + 2 branching rows (y=260, y=460), NO boss visible yet -> must pan right
         fr = np.zeros((lm.BASE[1], lm.BASE[0]), dtype=np.uint8)
-        for tpl_name, x, y in (("mirror/node_start", 300, 360), ("mirror/node_question", 480, 360)):
+        for tpl_name, x, y in (("mirror/node_start", 300, 360), ("mirror/node_question", 480, 260), ("mirror/node_sword", 480, 460)):
             tpl = lm.load_tpl(tpl_name)
             self.assertIsNotNone(tpl)
             th, tw = tpl.shape[:2]
@@ -1062,6 +1062,8 @@ class TestMirrorM1(unittest.TestCase):
         rect = (0, 0, lm.BASE[0], lm.BASE[1])
         targets = [
             "mirror/pack_flatbroke", "pack_leftmost",
+            "mirror/tile", "mirror/dungeon08", "mirror/enter_btn", "team_slot",
+            "mirror/kw_pierce", "mirror/kw_burn", "gift_slot_1", "gift_slot_3", "leftmost_gift", "reward_gift_1",
             "mirror/gift_refuse",
             "mirror/skip_red", "skip_battle", "thread_skip_battle",
             "confirm", "victory_confirm", "ocr:confirm", "mirror/confirm_team",
@@ -1074,6 +1076,23 @@ class TestMirrorM1(unittest.TestCase):
             self.assertTrue(lm.should_jitter(lbl), f"Expected should_jitter({lbl})=True")
             pts = [lm.jitter_pt(lbl, 700, 400, rect) for _ in range(30)]
             self.assertGreaterEqual(len(set(pts)), 10, f"Expected real jitter spread for {lbl}, got {set(pts)}")
+        # Verify team_slot vertical jitter stays strictly within +/-12px so adjacent team rows are never hit
+        tpts = [lm.jitter_pt("team_slot", 180, 300, rect) for _ in range(80)]
+        self.assertTrue(all(abs(py - 300) <= 12 for _, py in tpts), f"team_slot vertical jitter exceeded safe row bounds: {tpts[:10]}")
+
+        # Verify select_team routes its row click through jitter_pt("team_slot", ...)
+        import core.combat as cbat
+        team_jcalls = []
+        team_clicks = []
+        with patch.object(cbat, "get_rect", return_value=rect), \
+             patch.object(cbat, "wait_find", return_value=(160, 120)), \
+             patch.object(cbat, "grab_raw", return_value=np.zeros((lm.BASE[1], lm.BASE[0]), dtype=np.uint8)), \
+             patch.object(cbat, "find", return_value=(160, 260)), \
+             patch.object(cbat, "jitter_pt", side_effect=lambda *a, **kw: (team_jcalls.append(a[0]), lm.jitter_pt(*a, **kw))[1]), \
+             patch.object(cbat, "click", side_effect=lambda x, y, **kw: team_clicks.append((x, y, kw.get("label")))):
+            self.assertTrue(cbat.select_team(10, lambda _: None))
+        self.assertIn("team_slot", team_jcalls, f"select_team must call jitter_pt('team_slot'): {team_jcalls}")
+        self.assertEqual(team_clicks[0][2], "team_slot")
 
         # Pack drag in h_theme_pack must route pick_pt through jitter_pt
         c = copy.deepcopy(DEF_MCFG)
@@ -1087,6 +1106,201 @@ class TestMirrorM1(unittest.TestCase):
              patch("mirror.handlers._find_theme_pack", return_value=((760, 420), 0.95)):
             HANDLERS["THEME_PACK"](ctx, fr, rect, 12, "THEME_PACK", "mirror/theme_hdr_f1", (760, 140), 0.95)
         self.assertTrue(any("pack" in str(lbl) for lbl in jcalls), f"Expected pack drag to call jitter_pt, got {jcalls}")
+
+    def test_combat_loop_turn_stall_and_1200s_hard_cap(self):
+        import inspect
+        import core.combat as cbat
+        sig = inspect.signature(cbat.combat_loop)
+        self.assertEqual(sig.parameters["timeout"].default, 1200)
+        self.assertIn("turn_timeout", sig.parameters)
+        self.assertEqual(sig.parameters["turn_timeout"].default, 240)
+
+    def test_roman_rank_keeps_1_to_10_and_clamps_noisy_14(self):
+        from mirror.handlers import _roman_rank
+        # Draw noisy XIV (ring-arc blob read as X before IV) -> must NEVER return 14; must strip/clamp to 1..10 (IV=4)
+        patch = np.zeros((44, 90), dtype=np.uint8)
+        # X at x=6
+        cv2.line(patch, (8, 9), (21, 33), 220, 3)
+        cv2.line(patch, (21, 9), (8, 33), 220, 3)
+        # I at x=28
+        cv2.rectangle(patch, (28, 8), (31, 34), 220, -1)
+        # V at x=38
+        pts = np.array([[38, 8], [42, 8], [47, 28], [52, 8], [56, 8], [49, 34], [45, 34]])
+        cv2.fillPoly(patch, [pts], 220)
+        r = _roman_rank(patch)
+        self.assertTrue(1 <= r <= 10, f"Expected rank in 1..10, got {r}")
+        self.assertEqual(r, 4, f"Expected noisy XIV to resolve to IV (4), got {r}")
+
+    def test_f3_boss_shield_detected_and_linear_fog_map_skips_pan(self):
+        import copy, threading
+        from mirror.mapnav import detect_nodes
+        p_boss = r"C:\Users\minht.DESKTOP-7EBFRE0\.gemini\antigravity\brain\98b3cc9c-a341-454b-aabc-d27b7bc2b1f6\scratch\ev3_key\t_1024s.jpg"
+        p_fog = r"C:\Users\minht.DESKTOP-7EBFRE0\.gemini\antigravity\brain\98b3cc9c-a341-454b-aabc-d27b7bc2b1f6\scratch\ev3_key\t_0940s.jpg"
+        rect = (12, 36, 1554, 906)
+        if os.path.exists(p_boss):
+            bgr = cv2.resize(cv2.imread(p_boss)[24:628, 4:1040], lm.BASE)
+            g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            nodes = detect_nodes(g, rect=rect, bgr=bgr)
+            self.assertTrue(any(n["kind"] == "boss" for n in nodes), f"Expected F3 red shield boss detected, got {nodes}")
+        if os.path.exists(p_fog):
+            bgr = cv2.resize(cv2.imread(p_fog)[24:628, 4:1040], lm.BASE)
+            g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            c = copy.deepcopy(DEF_MCFG)
+            c["dry_run"] = True
+            logs = []
+            ctx = RunCtx(c, MirrorLogger(gui_log=logs.append, save_debug_png=False), threading.Event())
+            ctx.dry_bgr = bgr
+            HANDLERS["MAP"](ctx, g, rect, 16, "MAP", "mirror/map_hdr", (150, 110), 0.90)
+            self.assertFalse(any("pan map right" in l for l in logs), f"Linear F3 fog map must not pan right: {logs}")
+
+    def test_event_check_skips_sinner_click_when_check_passed_or_skip_red_active(self):
+        import copy, threading
+        p_red = r"C:\Users\minht.DESKTOP-7EBFRE0\.gemini\antigravity\brain\98b3cc9c-a341-454b-aabc-d27b7bc2b1f6\scratch\ev3_key\t_0968s.jpg"
+        p_grey = r"C:\Users\minht.DESKTOP-7EBFRE0\.gemini\antigravity\brain\98b3cc9c-a341-454b-aabc-d27b7bc2b1f6\scratch\ev2_key\t_108s.jpg"
+        if os.path.exists(p_red):
+            fr = cv2.cvtColor(cv2.resize(cv2.imread(p_red)[24:628, 4:1040], lm.BASE), cv2.COLOR_BGR2GRAY)
+            c = copy.deepcopy(DEF_MCFG); c["dry_run"] = True; logs = []
+            ctx = RunCtx(c, MirrorLogger(gui_log=logs.append, save_debug_png=False), threading.Event())
+            HANDLERS["EVENT_CHECK_PICK"](ctx, fr, (12, 36, 1554, 906), 28, "EVENT_CHECK_PICK", "mirror/very_high", (939, 867), 0.90)
+            self.assertTrue(any("click mirror/skip_red" in l for l in logs), f"Expected skip_red click when active, got {logs}")
+            self.assertFalse(any("very_high" in l for l in logs), f"Must NOT click very_high when skip_red active: {logs}")
+        if os.path.exists(p_grey):
+            fr = cv2.cvtColor(cv2.resize(cv2.imread(p_grey)[24:626, 4:1038], lm.BASE), cv2.COLOR_BGR2GRAY)
+            c = copy.deepcopy(DEF_MCFG); c["dry_run"] = True; logs = []
+            ctx = RunCtx(c, MirrorLogger(gui_log=logs.append, save_debug_png=False), threading.Event())
+            HANDLERS["EVENT_CHECK_PICK"](ctx, fr, (12, 36, 1546, 902), 28, "EVENT_CHECK_PICK", "mirror/very_high", (603, 867), 0.90)
+            self.assertTrue(any("click event_advance" in l for l in logs), f"Expected event_advance click on Check Passed, got {logs}")
+            self.assertFalse(any("very_high" in l for l in logs), f"Must NOT click very_high after Check Passed: {logs}")
+
+    def test_event_check_picks_sinner_on_who_should_do_it_threshold_screen(self):
+        import copy, threading
+        p_pick = os.path.join(lm.DIR, "debug", "20261209_030250_EVENT_CHECK_PICK.png")
+        if not os.path.exists(p_pick):
+            return
+        fr = cv2.imread(p_pick, 0)
+        c = copy.deepcopy(DEF_MCFG); c["dry_run"] = True; logs = []
+        ctx = RunCtx(c, MirrorLogger(gui_log=logs.append, save_debug_png=False), threading.Event())
+        HANDLERS["EVENT_CHECK_PICK"](ctx, fr, (0, 0, lm.BASE[0], lm.BASE[1]), 28, "EVENT_CHECK_PICK", "mirror/high", (260, 745), 0.90)
+        self.assertTrue(any("click mirror/high" in l for l in logs), f"Expected High sinner click on 'Who should do it?' screen, got {logs}")
+        self.assertFalse(any("check result visible" in l for l in logs), f"Must NOT treat 'Threshold + Predicted ???' as check result: {logs}")
+
+    def test_enter_dialog_waits_4_5s_and_reward_card_polls_header_gone(self):
+        import copy, threading
+        from unittest.mock import patch
+        import mirror.handlers as mh
+        c = copy.deepcopy(DEF_MCFG); c["dry_run"] = False; logs = []
+        ctx = RunCtx(c, MirrorLogger(gui_log=logs.append, save_debug_png=False), threading.Event())
+        sleeps = []
+        with patch.object(ctx, "act_click", return_value=True), \
+             patch.object(lm, "sleep", side_effect=lambda s: sleeps.append(s)):
+            mh.h_enter_dialog(ctx, np.zeros((814, 1532), np.uint8), (0, 0, 1532, 814), 3, "ENTER_DIALOG", "mirror/enter_btn", (900, 620), 0.95)
+        self.assertTrue(any(s >= 4.5 for s in sleeps), f"Expected >=4.5s sleep in h_enter_dialog, got {sleeps}")
+
+        # h_reward_card polls until mirror/reward_hdr disappears (2 polls still present -> 3rd gone)
+        hdr_seq = iter([((400, 120), 0.90), ((400, 120), 0.90), None])
+        sleeps2 = []
+        with patch.object(ctx, "act_click", return_value=True), \
+             patch.object(mh, "confirm_once", return_value=True), \
+             patch.object(lm, "grab", return_value=np.zeros((814, 1532), np.uint8)), \
+             patch.object(mh, "match_ms", side_effect=lambda *a, **kw: next(hdr_seq)), \
+             patch.object(lm, "sleep", side_effect=lambda s: sleeps2.append(s)), \
+             patch.object(mh.ocr, "find_text", return_value=None):
+            mh.h_reward_card(ctx, np.zeros((814, 1532), np.uint8), (0, 0, 1532, 814), 41, "REWARD_CARD", "mirror/reward_hdr", (400, 120), 0.95)
+        self.assertGreaterEqual(len(sleeps2), 2, f"Expected polling sleeps while reward_hdr still visible, got {sleeps2}")
+
+    def test_theme_pack_avoids_full_stopped_by_a_bullet_on_0_of_3_fallback(self):
+        import copy, threading
+        p1004 = r"C:\Users\minht.DESKTOP-7EBFRE0\.gemini\antigravity\brain\98b3cc9c-a341-454b-aabc-d27b7bc2b1f6\scratch\ev5_key\t_1004s.jpg"
+        if not os.path.exists(p1004):
+            return
+        fr = cv2.cvtColor(cv2.resize(cv2.imread(p1004)[24:628, 4:1040], lm.BASE), cv2.COLOR_BGR2GRAY)
+        rect = (0, 0, lm.BASE[0], lm.BASE[1])
+        c = copy.deepcopy(DEF_MCFG); c["dry_run"] = True; logs = []
+        ctx = RunCtx(c, MirrorLogger(gui_log=logs.append, save_debug_png=False), threading.Event())
+        ctx.floor = 3
+        ctx.refreshes = 3
+        self.assertTrue(HANDLERS["THEME_PACK"](ctx, fr, rect, 12, "THEME_PACK", "mirror/theme_hdr_f3", (760, 140), 0.90))
+        drag_log = next((l for l in logs if "drag " in l), "")
+        self.assertTrue(drag_log, f"Expected fallback pack drag log, got {logs}")
+        m = re.search(r"pt=\((\d+),", drag_log)
+        self.assertIsNotNone(m, f"Missing pt in {drag_log}")
+        px = int(m.group(1))
+        # Slot 1 (Full-Stopped by a Bullet) is around x=265; must skip it and pick Slot 2 (Dizzying Waves, x ~ 515)
+        self.assertGreaterEqual(px, 410, f"Dragged avoided Slot 1 'Full-Stopped by a Bullet'! {drag_log}")
+        self.assertLessEqual(px, 630, f"Expected Slot 2 'Dizzying Waves' around x=515, got {drag_log}")
+
+    def test_h_map_scans_after_zoom_out_and_handles_floor_transition(self):
+        import copy, threading
+        from unittest.mock import patch
+        import mirror.handlers as mh
+        p_old = r"C:\Users\minht.DESKTOP-7EBFRE0\.gemini\antigravity\brain\98b3cc9c-a341-454b-aabc-d27b7bc2b1f6\scratch\ev5_key\t_1010s.jpg"
+        p_new = r"C:\Users\minht.DESKTOP-7EBFRE0\.gemini\antigravity\brain\98b3cc9c-a341-454b-aabc-d27b7bc2b1f6\scratch\ev5_key\t_1016s.jpg"
+        if not (os.path.exists(p_old) and os.path.exists(p_new)):
+            return
+        fr_old = cv2.cvtColor(cv2.resize(cv2.imread(p_old)[24:628, 4:1040], lm.BASE), cv2.COLOR_BGR2GRAY)
+        fr_new = cv2.cvtColor(cv2.resize(cv2.imread(p_new)[24:628, 4:1040], lm.BASE), cv2.COLOR_BGR2GRAY)
+        rect = (0, 0, lm.BASE[0], lm.BASE[1])
+        events = []
+        # Simulate live h_map on first floor entry: zoom out x4 MUST execute BEFORE scan floor map ready
+        frames = iter([fr_old, fr_new, fr_new, fr_new])
+        c = copy.deepcopy(DEF_MCFG); c["dry_run"] = False; logs = []
+        ctx = RunCtx(c, MirrorLogger(gui_log=logs.append, save_debug_png=False), threading.Event())
+        ctx.floor = 3
+        ctx.expected_floor = 3
+        ctx.floor_entered = True
+        orig_wait = mh._wait_floor_map_ready_ex
+        def _rec_zoom(cp, n):
+            events.append(("zoom", n))
+        def _rec_wait(*a, **kw):
+            events.append(("scan", kw.get("expected_floor")))
+            return orig_wait(*a, **kw)
+        with patch.object(mh, "_do_zoom_out", side_effect=_rec_zoom), \
+             patch.object(mh, "_wait_floor_map_ready_ex", side_effect=_rec_wait), \
+             patch.object(lm, "grab", side_effect=lambda r: next(frames, fr_new)), \
+             patch.object(mh, "_grab_bgr", return_value=np.zeros((lm.BASE[1], lm.BASE[0], 3), dtype=np.uint8)), \
+             patch.object(lm, "sleep", return_value=None):
+            mh.h_map(ctx, fr_old, rect, 16, "MAP", "mirror/map_hdr", (160, 110), 0.90)
+        self.assertGreaterEqual(len(events), 2, f"Expected zoom then scan events, got {events}")
+        self.assertEqual(events[0], ("zoom", 4), f"Zoom out x4 must happen BEFORE map scan: {events}")
+        self.assertEqual(events[1], ("scan", 3), f"Map scan must happen right AFTER zoom out: {events}")
+        # Because fr_old (Floor 2) was seen before fr_new (Floor 3), a second zoom out x4 must run on the arrived floor
+        self.assertEqual(events[2], ("zoom", 4), f"Expected re-zoom after floor transition: {events}")
+
+    def test_event_choice_centers_pass_to_gain_and_choice_top_inside_box(self):
+        import copy, threading
+        p25 = r"C:\Users\minht.DESKTOP-7EBFRE0\.gemini\antigravity\brain\6ee73c2f-2878-461a-8c7e-edbb885a739c\scratch\docx_media\d5_image25.png"
+        p27 = r"C:\Users\minht.DESKTOP-7EBFRE0\.gemini\antigravity\brain\6ee73c2f-2878-461a-8c7e-edbb885a739c\scratch\docx_media\d5_image27.png"
+        if not (os.path.exists(p25) and os.path.exists(p27)):
+            return
+        rect = (0, 0, lm.BASE[0], lm.BASE[1])
+        # Case 1: d5_image25 composited onto right panel -> Choice 2 has "Pass to gain" (y in 337..460)
+        g25 = cv2.imread(p25, 0)
+        g25_s = cv2.resize(g25, (580, int(g25.shape[0] * 580 / g25.shape[1])))
+        canvas = np.zeros((lm.BASE[1], lm.BASE[0]), dtype=np.uint8)
+        canvas[108:108 + g25_s.shape[0], 825:825 + g25_s.shape[1]] = g25_s
+        c = copy.deepcopy(DEF_MCFG); c["dry_run"] = True; logs = []
+        ctx = RunCtx(c, MirrorLogger(gui_log=logs.append, save_debug_png=False), threading.Event())
+        self.assertTrue(HANDLERS["EVENT_CHOICE"](ctx, canvas, rect, 25, "EVENT_CHOICE", "mirror/choices_hdr", (900, 130), 0.90))
+        click_log = next((l for l in logs if "to_gain" in l), "")
+        self.assertTrue(click_log, f"Expected Pass to gain click on Choice 2, got {logs}")
+        m = re.search(r"pt=\((\d+),(\d+)\)", click_log)
+        self.assertIsNotNone(m, f"Missing pt in {click_log}")
+        cx, cy = int(m.group(1)), int(m.group(2))
+        self.assertTrue(1050 <= cx <= 1180, f"Expected horizontal center of choice box, got {click_log}")
+        self.assertTrue(365 <= cy <= 435, f"Expected vertical center of Choice 2 (337..460), got {click_log}")
+
+        # Case 2: No "Pass to gain" and no Proceed -> choice_top must land dead-center of Choice 1 (186..299), NOT y=310 gap
+        g27 = cv2.resize(cv2.imread(p27, 0), lm.BASE)
+        g27[620:814, 1150:1532] = 0  # mask Proceed button
+        logs2 = []
+        ctx2 = RunCtx(c, MirrorLogger(gui_log=logs2.append, save_debug_png=False), threading.Event())
+        self.assertTrue(HANDLERS["EVENT_CHOICE"](ctx2, g27, rect, 25, "EVENT_CHOICE", "mirror/choices_hdr", (900, 130), 0.90))
+        top_log = next((l for l in logs2 if "choice_top" in l), "")
+        self.assertTrue(top_log, f"Expected choice_top click, got {logs2}")
+        m2 = re.search(r"pt=\((\d+),(\d+)\)", top_log)
+        self.assertIsNotNone(m2)
+        cy2 = int(m2.group(2))
+        self.assertTrue(210 <= cy2 <= 280, f"choice_top must hit center of Choice 1 (186..299), not gap y=310: {top_log}")
 
 if __name__ == "__main__":
     unittest.main()

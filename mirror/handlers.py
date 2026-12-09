@@ -34,6 +34,8 @@ class RunCtx:
         self.refreshes = 0
         self.map_zoomed = False
         self.map_panned = False
+        self.floor_entered = True
+        self.expected_floor = None
         self.blocked_nodes = set()
         self.click_counts = {}
         self.dry = bool(mcfg.get("dry_run", False))
@@ -120,8 +122,8 @@ def h_dungeon_select(ctx, fr, rect, step, st, name, pt, sc):
 def h_enter_dialog(ctx, fr, rect, step, st, name, pt, sc):
     ctx.act_click(3, st, "mirror/enter_btn", pt, score=sc, times=1, delay=_m2_delay(), rect=rect)
     if not ctx.dry:
-        # Wait for CONNECTING transition so background DUNGEON_SELECT is not re-triggered
-        lm.sleep(2.5)
+        # Wait for "! Exploring !" chain animation + CONNECTING transition so DUNGEON_SELECT is not re-triggered
+        lm.sleep(4.5)
     return True
 
 def h_team_select(ctx, fr, rect, step, st, name, pt, sc):
@@ -238,6 +240,22 @@ PACK_OCR = {
     "pack_hatred": ("hatred", "despair"),
 }
 
+AVOID_PACK_OCR = ("full-stopped", "full stopped", "stopped by", "bullet")
+PACK_SLOT_XS = (265, 515, 766, 1017, 1268)
+
+def _pick_safe_fallback_pack(fr, rect):
+    """Return (slot_idx_1based, screen_pt, skipped_list) for the leftmost non-avoided Theme Pack slot."""
+    lines = ocr.read_lines(fr, roi=(80, 420, 1460, 620), min_conf=0.40)
+    skipped = []
+    for idx, bx in enumerate(PACK_SLOT_XS, start=1):
+        slot_txt = " ".join(t.lower() for t, (tx, _), _ in lines if abs(tx - bx) <= 125)
+        bad = next((kw for kw in AVOID_PACK_OCR if kw in slot_txt), None)
+        if bad:
+            skipped.append(f"slot#{idx}({bad})")
+            continue
+        return idx, _b2s(bx, 420, rect), skipped
+    return 1, _b2s(PACK_SLOT_XS[0], 420, rect), skipped
+
 def _find_theme_pack(pack_key, fr, rect):
     """Find a Theme Pack strictly (template >= 0.78, else OCR on pack title band)."""
     hit = match_ms(f"mirror/{pack_key}", fr, rect, PACK_ROW_ROI, 0.78)
@@ -324,20 +342,27 @@ def h_theme_pack(ctx, fr, rect, step, st, name, pt, sc):
                 chosen_pack, phit = alt, ahit
                 break
     if not phit:
-        # Fallback: leftmost pack when refreshes exhausted (0/3) and no priority pack found
-        pick_pt = lm.jitter_pt("pack_leftmost", *_b2s(265, 420, rect), rect)
-        ctx.logger.log(13, f, st, f"{'[DRY] ' if ctx.dry else ''}pack {primary} missing (0/3, best={lm.last_score.get(pack_tpl)}), drag leftmost", pt=pick_pt)
+        # Fallback: leftmost non-avoided pack when refreshes exhausted (0/3) and no priority pack found
+        slot_idx, base_pt, skipped = _pick_safe_fallback_pack(fr, rect)
+        pick_pt = lm.jitter_pt("pack_leftmost" if slot_idx == 1 else f"pack_slot_{slot_idx}", base_pt[0], base_pt[1], rect)
+        if skipped:
+            ctx.logger.log(13, f, st, f"{'[DRY] ' if ctx.dry else ''}pack {primary} missing (0/3, best={lm.last_score.get(pack_tpl)}), skip {','.join(skipped)} -> drag slot#{slot_idx}", pt=pick_pt)
+        else:
+            ctx.logger.log(13, f, st, f"{'[DRY] ' if ctx.dry else ''}pack {primary} missing (0/3, best={lm.last_score.get(pack_tpl)}), drag leftmost", pt=pick_pt)
     else:
         pick_pt = lm.jitter_pt(f"mirror/{chosen_pack}", phit[0][0], phit[0][1], rect)
         ctx.logger.log(12, f, st, f"{'[DRY] ' if ctx.dry else ''}drag pack {chosen_pack} down", score=phit[1], pt=pick_pt)
     ctx.refreshes = 0
+    ctx.map_zoomed = False
+    ctx.map_panned = False
+    ctx.floor_entered = True
+    ctx.expected_floor = f
     if not ctx.dry:
         with lm.click_lock:
             lm.human_move(pick_pt[0], pick_pt[1], dur=random.uniform(0.15, 0.30))
         dx_end = int(random.randint(-18, 18) * rect[2] / lm.BASE[0])
         dy = int(random.randint(195, 235) * rect[3] / lm.BASE[1])
         lm.drag(pick_pt[0], pick_pt[1], pick_pt[0] + dx_end, pick_pt[1] + dy, dur=0.35, hold=0.12)
-        lm.sleep(ACTION_DELAY)
     return True
 
 def h_loading(ctx, fr, rect, step, st, name, pt, sc):
@@ -380,24 +405,97 @@ def _grab_bgr(rect):
     im = np.asarray(sct.grab({"left": rect[0], "top": rect[1], "width": rect[2], "height": rect[3]}))
     return cv2.resize(im[:, :, :3], lm.BASE)
 
+def _read_map_floor(fr):
+    """Read current floor number from top-left 'Exploring Floor X' header via OCR; returns int or None."""
+    import re
+    lines = ocr.read_lines(fr, roi=(20, 75, 420, 180), min_conf=0.35)
+    for txt, _, _ in lines:
+        m = re.search(r"floor\s*(\d+)", txt, re.IGNORECASE)
+        if m:
+            return int(m.group(1))
+    hdr_txt = " ".join(txt for txt, (_, by), _ in sorted(lines, key=lambda it: it[1][0]) if by <= 135)
+    m = re.search(r"floor\s*(\d+)", hdr_txt, re.IGNORECASE)
+    return int(m.group(1)) if m else None
+
+def _wait_floor_map_ready_ex(ctx, rect, expected_floor=None, timeout=6.0):
+    """Scan zoomed-out map until target floor is active and entrance animation settles.
+    Returns (frame, saw_other_floor).
+    """
+    t_end = lm.time.time() + timeout
+    prev = None
+    last_fr = None
+    saw_other = False
+    while lm.time.time() < t_end and not lm.stop_ev.is_set():
+        fr = lm.grab(rect)
+        last_fr = fr
+        cur_f = _read_map_floor(fr)
+        if cur_f is None or (expected_floor is not None and cur_f != expected_floor):
+            if cur_f is not None and expected_floor is not None and cur_f != expected_floor:
+                saw_other = True
+            prev = None
+            lm.sleep(0.35)
+            continue
+        if expected_floor is None:
+            ctx.floor = cur_f
+        roi_cur = fr[200:640, 100:1360]
+        if prev is not None and prev.shape == roi_cur.shape:
+            diff = float(np.abs(roi_cur.astype(np.int16) - prev.astype(np.int16)).mean())
+            if diff < 2.5:
+                return fr, saw_other
+        prev = roi_cur
+        lm.sleep(0.35)
+    return last_fr, saw_other
+
+def _wait_floor_map_ready(ctx, rect, expected_floor=None, timeout=6.0):
+    """Scan screen until target floor map is active (not old floor exit door) and entrance animation settles."""
+    fr, _ = _wait_floor_map_ready_ex(ctx, rect, expected_floor=expected_floor, timeout=timeout)
+    return fr
+
+def _do_zoom_out(cp, n_scrolls):
+    with lm.click_lock:
+        lm.human_move(cp[0], cp[1], dur=0.2)
+        for _ in range(n_scrolls):
+            lm.scroll(-500)
+            lm.sleep(0.25)
+
 def h_map(ctx, fr, rect, step, st, name, pt, sc):
     if not ctx.map_zoomed:
         cp = _b2s(766, 380, rect)
-        ctx.logger.log(17, ctx.floor, st, f"{'[DRY] ' if ctx.dry else ''}zoom out x3", pt=cp)
+        first_floor_zoom = getattr(ctx, "floor_entered", False)
+        n_scrolls = 4 if first_floor_zoom else 3
+        ctx.logger.log(17, ctx.floor, st, f"{'[DRY] ' if ctx.dry else ''}zoom out x{n_scrolls}", pt=cp)
         if not ctx.dry:
-            lm.sleep(0.6)
-            with lm.click_lock:
-                lm.human_move(cp[0], cp[1], dur=0.2)
-                for _ in range(3):
-                    lm.scroll(-500)
-                    lm.sleep(0.25)
-            lm.sleep(0.5)
-            fr = lm.grab(rect)
+            if not first_floor_zoom:
+                lm.sleep(0.6)
+            _do_zoom_out(cp, n_scrolls)
+            if first_floor_zoom:
+                exp_f = getattr(ctx, "expected_floor", None)
+                ctx.logger.log(17, ctx.floor, st, f"scan floor {exp_f or ctx.floor} map ready after zoom")
+                ready_fr, saw_other = _wait_floor_map_ready_ex(ctx, rect, expected_floor=exp_f, timeout=6.0)
+                if saw_other:
+                    # Initial zoom fired during old-floor exit animation; re-zoom now that target floor settled
+                    ctx.logger.log(17, ctx.floor, st, f"floor {exp_f or ctx.floor} arrived -> zoom out x{n_scrolls}", pt=cp)
+                    _do_zoom_out(cp, n_scrolls)
+                    lm.sleep(ACTION_DELAY)
+                    ready_fr = lm.grab(rect)
+                if ready_fr is not None:
+                    fr = ready_fr
+            else:
+                lm.sleep(ACTION_DELAY)
+                fr = lm.grab(rect)
         ctx.map_zoomed = True
+        ctx.floor_entered = False
+        ctx.expected_floor = None
     bgr = getattr(ctx, "dry_bgr", None) if ctx.dry else _grab_bgr(rect)
     nodes = mapnav.detect_nodes(fr, rect, bgr=bgr)
-    # If Boss (Col 6) is still off the right edge at floor start (C0), gently pan camera right once so full DP can plan from C0 -> Boss
-    if not ctx.map_panned and nodes and not any(n["kind"] == "boss" for n in nodes):
+    # Guard against pointless repeated pan on linear fog maps (e.g. F3 Hatred and Despair: 1-2 nodes straight ahead on one row)
+    st_n0 = next((n for n in nodes if n["kind"] == "start"), None)
+    sx_s, sy_s = rect[2] / lm.BASE[0], rect[3] / lm.BASE[1]
+    near = [n for n in nodes if n["kind"] != "start" and (st_n0 is None or (st_n0["x"] + 40 * sx_s <= n["x"] <= st_n0["x"] + 520 * sx_s))]
+    ys_near = [n["y"] for n in near]
+    is_linear_fog = bool(near) and len(near) <= 2 and ((max(ys_near) - min(ys_near)) <= 60 * sy_s)
+    # If Boss (Col 6) is still off the right edge on a branching floor map, gently pan camera right once so full DP can plan from C0 -> Boss
+    if not ctx.map_panned and nodes and not is_linear_fog and not any(n["kind"] == "boss" for n in nodes):
         p1, p2 = _b2s(1080, 400, rect), _b2s(720, 400, rect)
         ctx.logger.log(17, ctx.floor, st, f"{'[DRY] ' if ctx.dry else ''}pan map right to reveal boss", pt=p1)
         ctx.map_panned = True
@@ -507,18 +605,73 @@ def shop_logic(ctx, fr, rect):
 def h_event_text(ctx, fr, rect, step, st, name, pt, sc):
     return ctx.act_click(step, st, name, pt, score=sc, delay=0.4, rect=rect)
 
+CHOICE_PANEL_ROI = (815, 165, 1450, 680)
+
+def _detect_choice_boxes(fr, x1=860, x2=1360, y1=160, y2=690):
+    """Detect visible right-panel Choice card (y1, y2) intervals in BASE coords via solid cream borders."""
+    cov = (fr[y1:y2, x1:x2] > 65).mean(axis=1)
+    rows = np.where(cov >= 0.80)[0] + y1
+    lines = []
+    for r in rows:
+        if lines and r - lines[-1][-1] <= 10:
+            lines[-1].append(int(r))
+        else:
+            lines.append([int(r)])
+    ys = [int(np.mean(g)) for g in lines]
+    boxes = []
+    i = 0
+    while i + 1 < len(ys):
+        a, b = ys[i], ys[i + 1]
+        if 75 <= (b - a) <= 220 and float(fr[a + 8:b - 8, x1:x2].mean()) < 65:
+            boxes.append((a, b))
+            i += 2
+            continue
+        i += 1
+    return boxes
+
+def _snap_to_choice_center(by, boxes, default_cx=1115):
+    """Snap a matched y inside the right-panel Choices list to the exact center of its enclosing Choice box."""
+    for y1, y2 in boxes:
+        if (y1 - 8) <= by <= (y2 + 8):
+            return default_cx, (y1 + y2) // 2
+    if boxes:
+        best = min(boxes, key=lambda b: abs((b[0] + b[1]) / 2.0 - by))
+        if abs((best[0] + best[1]) / 2.0 - by) <= 95:
+            return default_cx, (best[0] + best[1]) // 2
+    return default_cx, int(by)
+
 # BOOKMARK: S26 (if no Proceed/to_gain, pick topmost choice -> jumps to S31)
 def h_event_choice(ctx, fr, rect, step, st, name, pt, sc):
+    import re
     ph = match_ms("mirror/proceed", fr, rect, (1150, 620, 1532, 814), 0.76)
     if ph:
         return ctx.act_click(27, st, "mirror/proceed", ph[0], score=ph[1], delay=0.45, rect=rect)
     oph = ocr.find_text(fr, "proceed", roi=(1150, 620, 1532, 814), rect=rect)
     if oph:
         return ctx.act_click(27, st, "ocr:proceed", oph[0], score=oph[1], delay=0.45, rect=rect)
-    gh = match_ms("mirror/to_gain", fr, rect, (650, 140, 1510, 740), 0.74)
+    boxes = _detect_choice_boxes(fr)
+    # 1) OCR search for "Pass to gain" / "gain ... E.G.O Gift" strictly inside right Choices panel
+    ocr_hit = None
+    for txt, (bx, by), conf in ocr.read_lines(fr, roi=CHOICE_PANEL_ROI, min_conf=0.40):
+        norm = re.sub(r"\s+", "", txt.lower())
+        if "passtogain" in norm or "togain" in norm:
+            ocr_hit = (2, conf, by, txt)
+            break
+        if ("gain" in norm and "gift" in norm) and "lose" not in norm and "give" not in norm:
+            if ocr_hit is None or conf > ocr_hit[1]:
+                ocr_hit = (1, conf, by, txt)
+    if ocr_hit is not None:
+        cx, cy = _snap_to_choice_center(ocr_hit[2], boxes)
+        return ctx.act_click(25, st, "ocr:to_gain", _b2s(cx, cy, rect), score=ocr_hit[1], delay=0.45, rect=rect)
+    # 2) Strict template fallback inside right Choices panel (0.82 avoids 0.75 false positives below choices)
+    gh = match_ms("mirror/to_gain", fr, rect, CHOICE_PANEL_ROI, 0.82)
     if gh:
-        return ctx.act_click(25, st, "mirror/to_gain", gh[0], score=gh[1], delay=0.45, rect=rect)
-    return ctx.act_click(26, st, "choice_top", _b2s(1120, 310, rect), delay=0.45, rect=rect)
+        _, gby = _s2b(gh[0][0], gh[0][1], rect)
+        cx, cy = _snap_to_choice_center(gby, boxes)
+        return ctx.act_click(25, st, "mirror/to_gain", _b2s(cx, cy, rect), score=gh[1], delay=0.45, rect=rect)
+    # 3) No Pass-to-gain option -> click dead-center of topmost detected Choice box (fallback y=245, inside Choice 1)
+    top_y = (boxes[0][0] + boxes[0][1]) // 2 if boxes else 245
+    return ctx.act_click(26, st, "choice_top", _b2s(1115, top_y, rect), delay=0.45, rect=rect)
 
 def h_event_wait(ctx, fr, rect, step, st, name, pt, sc):
     if ctx.dry:
@@ -529,7 +682,25 @@ def h_event_wait(ctx, fr, rect, step, st, name, pt, sc):
     return True
 
 def h_event_check(ctx, fr, rect, step, st, name, pt, sc):
-    # Q3 fallback: Very High -> High -> Normal -> first sinner
+    # 1) Active red SKIP takes priority (e.g. Check Passed dialogue with SKIP lit)
+    sk = match_ms("mirror/skip_red", fr, rect, (1150, 620, 1532, 814), 0.78)
+    if sk and float(fr[700:770, 1260:1455].mean()) >= 75:
+        return ctx.act_click(24, "EVENT_TEXT", "mirror/skip_red", sk[0], score=sk[1], delay=ACTION_DELAY, rect=rect)
+    # 2) If Check Passed / Check Failed / Outcome result is already on screen (NOT the pre-pick "Who should do it? / Predicted ???" screen), advance narrative without re-clicking Sinner
+    has_commence = bool(
+        match_ms("mirror/commence", fr, rect, (1150, 620, 1532, 814), 0.74)
+        or ocr.find_text(fr, "commence", roi=(1150, 620, 1532, 814), rect=rect)
+    )
+    is_picking = bool(
+        ocr.find_text(fr, ("who should", "choose a character", "predicted"), roi=(660, 180, 1420, 520), rect=rect, min_conf=0.45)
+    )
+    if not has_commence and not is_picking and (
+        ocr.find_text(fr, ("check passed", "check failed"), roi=(660, 420, 1240, 580), rect=rect, min_conf=0.45)
+        or ocr.find_text(fr, "outcome", roi=(960, 320, 1320, 520), rect=rect, min_conf=0.45)
+    ):
+        ctx.logger.log(29, ctx.floor, st, "check result visible -> tap narrative to advance")
+        return ctx.act_click(29, st, "event_advance", _b2s(420, 480, rect), delay=ACTION_DELAY, rect=rect)
+    # 3) Genuine Sinner pick step: Very High -> High -> Normal -> first sinner
     pick, pick_lbl, pick_sc = None, "sinner_1", None
     for tpl_name in ("mirror/very_high", "mirror/high", "mirror/normal_odds"):
         hit = match_ms(tpl_name, fr, rect, (20, 660, 1120, 735), 0.74)
@@ -539,17 +710,16 @@ def h_event_check(ctx, fr, rect, step, st, name, pt, sc):
             break
     if pick is None:
         pick = _b2s(100, 745, rect)
-    ctx.act_click(28, st, pick_lbl, pick, score=pick_sc, delay=0.35, rect=rect)
+    ctx.act_click(28, st, pick_lbl, pick, score=pick_sc, delay=ACTION_DELAY, rect=rect)
     fr2 = fr if ctx.dry else lm.grab(rect)
     ch = match_ms("mirror/commence", fr2, rect, (1150, 620, 1532, 814), 0.74)
     if not ch:
         och = ocr.find_text(fr2, "commence", roi=(1150, 620, 1532, 814), rect=rect)
         if och:
-            return ctx.act_click(29, st, "ocr:commence", och[0], score=och[1], delay=0.5, rect=rect)
-        # Check already finished (e.g. "Check Passed" + narrative ▼ with grey SKIP) or coin animation running -> tap narrative box to advance
+            return ctx.act_click(29, st, "ocr:commence", och[0], score=och[1], delay=ACTION_DELAY, rect=rect)
         ctx.logger.log(29, ctx.floor, st, "commence absent (check result/anim) -> tap narrative to advance")
-        return ctx.act_click(29, st, "event_advance", _b2s(420, 480, rect), delay=0.5, rect=rect)
-    return ctx.act_click(29, st, "mirror/commence", ch[0], score=ch[1], delay=0.5, rect=rect)
+        return ctx.act_click(29, st, "event_advance", _b2s(420, 480, rect), delay=ACTION_DELAY, rect=rect)
+    return ctx.act_click(29, st, "mirror/commence", ch[0], score=ch[1], delay=ACTION_DELAY, rect=rect)
 
 def h_shop(ctx, fr, rect, step, st, name, pt, sc):
     shop_logic(ctx, fr, rect)
@@ -563,19 +733,24 @@ def h_shop_leave_confirm(ctx, fr, rect, step, st, name, pt, sc):
     return confirm_once(ctx, 37, st, ["mirror/confirm_grace", "confirm", "mirror/confirm_gift"], roi=(640, 460, 1280, 760), thr=0.72, frame=fr, rect=rect, delay=0.45)
 
 # --- M6: S41-S52 Handlers (Rewards, Forfeit, Claim & Loop) ---
+_ROMAN_1_TO_10 = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6, "VII": 7, "VIII": 8, "IX": 9, "X": 10}
+
 def _roman_rank(patch):
-    # Parse clean sans-serif Roman numerals (I..X) inside dark circular badge
+    # Parse clean sans-serif Roman numerals (I..X = 1..10) inside dark circular badge, filtering ring-border noise
     _, bw = cv2.threshold(patch, 150, 255, cv2.THRESH_BINARY)
     n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(bw)
-    glyphs = []
+    raw_glyphs = []
     for i in range(1, n_cc):
         x, y, w, h, area = stats[i]
-        if area < 24 or h < 12 or w > 36:
+        if area < 24 or h < 12 or w > 24 or area / float(max(1, w * h)) < 0.18:
             continue
-        glyphs.append((x, y, w, h, i))
+        raw_glyphs.append((x, y, w, h, i))
+    if not raw_glyphs:
+        return 0
+    max_h = max(g[3] for g in raw_glyphs)
+    glyphs = sorted([g for g in raw_glyphs if g[3] >= max_h * 0.65], key=lambda g: g[0])
     if not glyphs:
         return 0
-    glyphs.sort(key=lambda g: g[0])
     syms = []
     for x, y, w, h, idx in glyphs:
         if w / float(h) < 0.38:
@@ -588,11 +763,14 @@ def _roman_rank(patch):
             top_span = int(top_cols[-1] - top_cols[0] + 1) if top_cols.size else 1
             bot_span = int(bot_cols[-1] - bot_cols[0] + 1) if bot_cols.size else 1
             syms.append("V" if bot_span < top_span * 0.65 else "X")
-    vals = [{"I": 1, "V": 5, "X": 10}[s] for s in syms]
-    total = 0
-    for i, v in enumerate(vals):
-        total += -v if (i + 1 < len(vals) and v < vals[i + 1]) else v
-    return total
+    s_str = "".join(syms)
+    if s_str in _ROMAN_1_TO_10:
+        return _ROMAN_1_TO_10[s_str]
+    # If ring-border artifact added an outer glyph (e.g. noisy 'XIV' -> 'IV'), strip one outer symbol and validate 1..10
+    for cand in (s_str[1:], s_str[:-1]):
+        if cand in _ROMAN_1_TO_10:
+            return _ROMAN_1_TO_10[cand]
+    return 1
 
 def h_reward_card(ctx, fr, rect, step, st, name, pt, sc):
     # Guard against accidental "You have not selected a reward yet. Continue without choosing a reward?" popup
@@ -639,6 +817,12 @@ def h_reward_card(ctx, fr, rect, step, st, name, pt, sc):
     ctx.act_click(41, st, "reward_card", _b2s(cx, cy, rect), delay=ACTION_DELAY, rect=rect)
     ok = confirm_once(ctx, 41, st, ["mirror/confirm_reward", "confirm", "mirror/confirm_gift"], roi=(550, 520, 1250, 780), frame=fr if ctx.dry else None, rect=rect, timeout=4, delay=ACTION_DELAY)
     if ok and not ctx.dry:
+        # Poll up to 3.0s until REWARD_CARD header disappears so slow CONNECTING never triggers a stale 2nd click onto REWARD_GIFTS
+        t_end = lm.time.time() + 3.0
+        while lm.time.time() < t_end and not lm.stop_ev.is_set():
+            if not match_ms("mirror/reward_hdr", lm.grab(rect), rect, (180, 40, 1080, 210), 0.74):
+                break
+            lm.sleep(0.4)
         lm.sleep(ACTION_DELAY)
     return ok
 

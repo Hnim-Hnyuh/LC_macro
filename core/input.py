@@ -154,6 +154,11 @@ def can_miss_click(label):
 
 JITTER_FALLBACK_BOX = (
     ("pack", None, (160, 220)),
+    ("team_slot", None, (110, 22)),
+    ("mirror/kw_", "mirror/kw_pierce", (120, 200)),
+    ("gift_slot", None, (220, 86)),
+    ("reward_gift", None, (160, 160)),
+    ("leftmost_gift", None, (160, 160)),
     ("refresh", "mirror/refresh_03", (150, 48)),
     ("claim", "mirror/claim_rewards", (180, 56)),
     ("refuse", "mirror/gift_refuse", (170, 52)),

@@ -16,12 +16,16 @@ tpl_cache, missing, last_score, last_scale, scale_cache, last_clicks, _hwnd = {}
 JITTER_BTNS = {
     "luxcavation", "skip_battle", "thread_skip_battle", "energy_bar",
     "tab_lunacy", "tab_modules", "btn_max", "confirm", "victory_confirm",
+    "mirror/tile", "mirror/dungeon08", "mirror/enter_btn", "team_slot", "leftmost_gift",
     "mirror/gift_refuse", "mirror/skip_red", "mirror/gift_select",
     "mirror/claim_rewards", "mirror/claim_5", "mirror/refresh_03",
     "mirror/confirm_team", "mirror/confirm_grace", "mirror/confirm_gift", "mirror/confirm_reward",
     "mirror/pack_flatbroke", "mirror/pack_hells", "mirror/pack_hatred",
 }
-JITTER_KEYWORDS = ("refuse", "skip", "confirm", "refresh", "select", "claim", "pack")
+JITTER_KEYWORDS = (
+    "refuse", "skip", "confirm", "refresh", "select", "claim", "pack",
+    "mirror/kw_", "gift_slot", "reward_gift", "team_slot",
+)
 on_state = lambda: None
 U32 = ctypes.windll.user32
 

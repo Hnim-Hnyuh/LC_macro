@@ -22,11 +22,11 @@
       "n": 2
     },
     "skip10": {
-      "en": false,
+      "en": true,
       "n": 1
     },
     "thread": {
-      "en": false,
+      "en": true,
       "n": 3
     }
   },

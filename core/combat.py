@@ -73,7 +73,10 @@ def select_team(tid, log):
         drag(tx, ya, int(ya - sgn * dy), 0.35, hold=0.30)
         nm = find(m_name, lm_thr, log=log, frame=grab_raw(rect), rect=rect, raw=True, roi=roi)
         ty = (nm[1] + (tid - m_id) * sh) if nm else (ty - sgn * dy)
-    click(tx, int(max(y_min, min(y_max, ty))), delay=0.5)
+    base_y = int(max(y_min, min(y_max, ty)))
+    jtx, jty = jitter_pt("team_slot", tx, base_y, rect)
+    jty = int(max(y_min, min(y_max, jty)))
+    click(jtx, jty, delay=0.5, label="team_slot")
     log(f"Selected Team ID #{tid} (via landmark #{m_id})")
     return True
 
@@ -114,11 +117,12 @@ def _battle_entered(fr_raw, fr_b, rect, log=None):
         or find("mirror/battle_pause", 0.76, log=log, frame=fr_b, rect=rect, roi=(1350, 0, 1460, 100))
     )
 
-def combat_loop(log, timeout=600, exit_check=None):
+def combat_loop(log, timeout=1200, exit_check=None, turn_timeout=240):
     log("Waiting for battle screen (<< MAX)...")
     rect = get_rect(focus=True)
     in_load, load_left = False, 0
     t_battle = time.time()
+    t_last_act = t_battle
 
     def handle_loading(fr_1532):
         nonlocal in_load, load_left
@@ -155,14 +159,20 @@ def combat_loop(log, timeout=600, exit_check=None):
         return False
     log("Battle started (<< MAX / Win Rate detected)")
     in_load, turn = False, 0
+    t_last_act = time.time()
 
     while not stop_ev.is_set():
-        if time.time() - t_battle > timeout:
+        now = time.time()
+        if now - t_battle > timeout:
             log(f"Abort combat: timeout > {timeout}s")
+            return "timeout"
+        if now - t_last_act > turn_timeout:
+            log(f"Abort combat: turn stall > {turn_timeout}s")
             return "timeout"
         fr_raw = grab_raw(rect)
         fr_b = cv2.resize(fr_raw, BASE)
         if handle_loading(fr_b):
+            t_last_act = time.time()
             continue
         if exit_check and (ex := exit_check(fr_b, rect)):
             log(f"Battle ended -> {ex}")
@@ -200,6 +210,7 @@ def combat_loop(log, timeout=600, exit_check=None):
                 if find(bs_tpl, 0.75, log=log, raw=True):
                     click(bst[0], bst[1] + int(55 * last_scale.get(bs_tpl, 1.0)), delay=0.3)
                 log(f"Turn {turn}: Win Rate (P) -> Start (Enter)")
+                t_last_act = time.time()
                 sleep(1.5)
                 if turn > 1 and random.random() < 0.2:
                     tap_random(rect, (2, 5), (0.1, 0.2), log, "Mid-battle tap")

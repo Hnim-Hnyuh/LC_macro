@@ -59,7 +59,7 @@
   "floors_to_run": 3,
   "runs": 1,
   "dry_run": false,
-  "start_from_current": false,
+  "start_from_current": true,
   "auto_charge_before_claim": false,
   "shop_auto_buy": false,
   "shop_max_buys": 2,

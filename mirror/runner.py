@@ -87,7 +87,10 @@ def run_mirror(mcfg, gui_log=None, on_status=None):
                     logger.log(52, ctx.floor, st, f"Finished run {run_i}/{total_runs}")
                     ctx.done_run = True
                     break
+                t_h = time.time()
                 ok = HANDLERS[st](ctx, fr, rect, step, st, name, pt, sc)
+                if st == "BATTLE" or (ok and (time.time() - t_h) >= 10.0):
+                    same_since = time.time()
                 if ok:
                     fails = 0
                 else:
